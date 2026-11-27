@@ -1,0 +1,67 @@
+{
+  "windows": [
+    {
+      "name": "way0-pf0-bar2",
+      "axi_base": 17179869184,
+      "size": 268435456,
+      "pf": 0,
+      "bar": 2,
+      "way": 0,
+      "cpu": "any"
+    },
+    {
+      "name": "way1-pf0-bar2",
+      "axi_base": 17716740096,
+      "size": 268435456,
+      "pf": 0,
+      "bar": 2,
+      "way": 1,
+      "cpu": "any"
+    },
+    {
+      "name": "way0-pf1-bar2",
+      "axi_base": 18253611008,
+      "size": 268435456,
+      "pf": 1,
+      "bar": 2,
+      "way": 0,
+      "cpu": "any"
+    },
+    {
+      "name": "way0-pf0-bar4",
+      "axi_base": 2204391964672,
+      "size": 8388608,
+      "pf": 0,
+      "bar": 4,
+      "way": 0,
+      "cpu": "any"
+    },
+    {
+      "name": "way1-pf0-bar4",
+      "axi_base": 2204660400128,
+      "size": 8388608,
+      "pf": 0,
+      "bar": 4,
+      "way": 1,
+      "cpu": "any"
+    },
+    {
+      "name": "way0-pf0-bar0",
+      "axi_base": 263882790666240,
+      "size": 524288,
+      "pf": 0,
+      "bar": 0,
+      "way": 0,
+      "cpu": "hcpu"
+    },
+    {
+      "name": "way1-pf0-bar0",
+      "axi_base": 263882791714816,
+      "size": 524288,
+      "pf": 0,
+      "bar": 0,
+      "way": 1,
+      "cpu": "hcpu"
+    }
+  ]
+}

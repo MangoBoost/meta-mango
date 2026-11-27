@@ -1,0 +1,13 @@
+[Match]
+Name=mango_mgmt
+
+[Network]
+Address=192.168.10.2/24
+IPForward=no
+DHCP=no
+# The carrier comes up only after the host starts talking, so set the
+# address without waiting for it.
+ConfigureWithoutCarrier=yes
+# Default route on the device, so replies reach a host whose address is
+# outside 192.168.10.0/24.
+DefaultRouteOnDevice=yes

@@ -1,0 +1,19 @@
+[Unit]
+Description=PfTester on-card engine
+After=local-fs.target
+ConditionPathExists=/dev/mem
+
+[Service]
+Type=simple
+# Settings are described in /etc/default/pftester-engine.
+Environment=PFTESTER_MAX_BUFFER=0x400000
+Environment=PFTESTER_NET_IP=192.168.10.2
+EnvironmentFile=-/etc/default/pftester-engine
+# Wait until the management netdev has the address.
+ExecStartPre=/bin/sh -c 'until ip -o addr show | grep -q "${PFTESTER_NET_IP}"; do sleep 1; done'
+ExecStart=/usr/bin/pftester-engine -v serve --net "${PFTESTER_NET_IP}" --work-dir /var/lib/pftester --dma-carveout "${PFTESTER_DMA_CARVEOUT}" --max-buffer "${PFTESTER_MAX_BUFFER}"
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

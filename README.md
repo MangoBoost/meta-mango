@@ -36,10 +36,13 @@ The repository root is not a layer itself; it holds these sub-layers:
 
 ## Supported machines
 
-| Machine                   | Description                |
-| ------------------------- | -------------------------- |
-| `mango-versal-lp-generic` | MangoBoost Versal LP board |
-| `mango-versal-lp-boostx-base` | BoostX Base |
+| Machine                       | Description                | `mango-bsp`           |
+| ----------------------------- | -------------------------- | --------------------- |
+| `mango-versal-lp-generic`     | MangoBoost Versal LP board |                       |
+| `mango-versal-lp-boostx-base` | BoostX Base                | 1.0.0-261104 or later |
+| `mango-versal-lp-boostx-dps`  | BoostX DPS                 | 1.0.0-261130 or later |
+
+The `mango-bsp` column is the oldest package version the machine works with.
 
 ## Build guide
 
@@ -72,15 +75,18 @@ The repository root is not a layer itself; it holds these sub-layers:
 
 ### Using another package build
 
-The recipes pin the mango-cli tarball and the mango-mgmt source they were
-verified with, so nothing has to be set before the first build. To use
+The recipes pin the mango-cli tarball and the mango-mgmt and PfTester
+sources they were verified with, so nothing has to be set before the
+first build. To use
 another build, override the pins in
 `project-spec/meta-user/conf/petalinuxbsp.conf`:
 ```
-MANGO_CLI_URI = "https://repo.mangoboost.io/artifactory/public-generic/petalinux-2025.2/mango-cli-boostx-0.8.6-0.petalinux-2025.2-aarch64.tar.gz"
+MANGO_CLI_URI = "https://repo.mangoboost.io/artifactory/public-generic/petalinux-2025.2/mango-cli-boostx-0.8.8-0.petalinux-2025.2-aarch64.tar.gz"
 MANGO_CLI_SHA256 = "<sha256 of the tarball, also served at <MANGO_CLI_URI>.sha256>"
 MANGO_MGMT_URI = "git://github.com/MangoBoost/mango-drivers.git;protocol=https;branch=main"
 MANGO_MGMT_SRCREV = "<commit>"
+PFTESTER_URI = "git://github.com/MangoBoost/PfTester-SW.git;protocol=https;branch=main"
+PFTESTER_SRCREV = "<commit>"
 ```
 
 To check that the mango-cli tarball came from MangoBoost, download it
@@ -90,6 +96,29 @@ the MangoBoost signing key:
 curl -sn https://repo.mangoboost.io/artifactory/api/security/keypair/mb-gpg/public | gpg --import
 gpg --verify <tarball>.asc <tarball>
 ```
+
+### PfTester
+
+PfTester is the on-card side of the platform tester: the `pftester-engine`
+service and the `pftester_lcpu` kernel module, built from
+[PfTester-SW](https://github.com/MangoBoost/PfTester-SW).
+The engine serves the host over the management netdev of mango-mgmt
+(`192.168.10.2`), so the two run side by side.
+
+- Available machines:
+  - `mango-versal-lp-boostx-dps`
+
+One variable, `MANGO_PFTESTER`, switches all of it: the
+`packagegroup-mango-pftester` package group (engine, kernel module,
+service) and the `pftester-lcpu` device tree node. It defaults to `1` on
+the machines above and `0` on every other machine.
+
+- **Remove**: add this line to
+  `project-spec/meta-user/conf/petalinuxbsp.conf` and rebuild.
+  ```
+  MANGO_PFTESTER = "0"
+  ```
+- **Add**: delete that line and rebuild.
 
 ### Building by hand
 

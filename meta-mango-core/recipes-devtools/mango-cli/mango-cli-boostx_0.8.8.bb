@@ -2,11 +2,11 @@ DESCRIPTION = "CLI tools for MangoBoost SDK users (prebuilt, BoostX)"
 SECTION = "utils"
 LICENSE = "LicenseRef-MangoBoost-Proprietary-1.0"
 LIC_FILES_CHKSUM = "file://usr/share/licenses/mango-cli-boostx/LICENSE;md5=23929374febfa493de24eb9f508c82c8 \
-                    file://usr/share/licenses/mango-cli-boostx/NOTICE;md5=7b89340de4fe37f3fc9db65ab88a7fce"
+                    file://usr/share/licenses/mango-cli-boostx/NOTICE;md5=3480d9f537adee1c5fef2d49fb760541"
 NO_GENERIC_LICENSE[LicenseRef-MangoBoost-Proprietary-1.0] = "usr/share/licenses/mango-cli-boostx/LICENSE"
 
 MANGO_CLI_URI ?= "https://repo.mangoboost.io/artifactory/public-generic/petalinux-2025.2/mango-cli-boostx-${PV}-0.petalinux-2025.2-aarch64.tar.gz"
-MANGO_CLI_SHA256 ?= "cc587d7ddf36aa808df084f8308756c437e95274305af734b0f681dcb742afd2"
+MANGO_CLI_SHA256 ?= "558a611e7fdc015ffc45e75dd8fa7043b27d1765b0bd72d8942fc7d138cbfa77"
 
 SRC_URI = "${MANGO_CLI_URI};subdir=${BP}"
 SRC_URI[sha256sum] = "${MANGO_CLI_SHA256}"
