@@ -6,9 +6,13 @@ Redistribution terms of the binaries the build writes to `images/linux/`.
 - image.ub: the Linux kernel (v2.0 only)
 - image.ub: the mango-mgmt kernel module (v2.0 only; source at
   https://github.com/MangoBoost/mango-drivers)
+- image.ub: the pftester_lcpu kernel module, BoostX DPS only (v2.0 only;
+  source at https://github.com/MangoBoost/PfTester-SW)
 
 [BSD-3-Clause License](./BSD-3-Clause)
 - bl31.elf
+- image.ub: pftester-engine, BoostX DPS only (source at
+  https://github.com/MangoBoost/PfTester-SW)
 
 [MIT License](./MIT)
 - plm.elf

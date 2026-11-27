@@ -5,7 +5,7 @@ LIC_FILES_CHKSUM = "file://${WORKDIR}/git/LICENSE;md5=b234ee4d69f5fce4486a80fdaf
                     file://${WORKDIR}/git/LICENSES/MIT;md5=0635ec3a6ece67bf657bda470c5947bf"
 
 MANGO_MGMT_URI ?= "git://github.com/MangoBoost/mango-drivers.git;protocol=https;branch=main"
-MANGO_MGMT_SRCREV ?= "339d5db3e8b92b53abaa6dabc237d94762b410e2"
+MANGO_MGMT_SRCREV ?= "79ecdfc4093e2664f65c0d752cf8ab152dfea3d6"
 
 SRC_URI = "${MANGO_MGMT_URI}"
 SRCREV = "${MANGO_MGMT_SRCREV}"

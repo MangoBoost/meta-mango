@@ -1,0 +1,7 @@
+/ {
+	pftester_lcpu0: pftester-lcpu@400000000 {
+		compatible = "mangoboost,pftester-lcpu-v000";
+		reg = <0x4 0x00000000 0x0 0x00050000>; /* LCPU IP window; not ioremapped */
+		status = "okay";
+	};
+};

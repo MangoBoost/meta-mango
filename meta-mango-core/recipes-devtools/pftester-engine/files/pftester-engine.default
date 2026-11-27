@@ -1,0 +1,13 @@
+# Settings of pftester-engine.service.
+
+# BASE:SIZE of a reserved no-map region for the test buffers. Leave empty to
+# take them from CMA through pftester_lcpu.
+PFTESTER_DMA_CARVEOUT=
+
+# Largest test page in bytes. A bigger request is refused instead of running
+# the card out of memory.
+PFTESTER_MAX_BUFFER=0x400000
+
+# Address the engine listens on. It must be an address of the management
+# netdev.
+PFTESTER_NET_IP=192.168.10.2
