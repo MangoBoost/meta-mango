@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 MangoBoost, Inc.
 set -uo pipefail
 
 # Developer half: unpack the XSA, stage what both images need, render the BIFs,
@@ -22,25 +23,25 @@ XSA_BIF="${BASE_DIR}/_pkg_xsa_bif.py"
 # by this project, so they stay options - but the project root is not a source.
 BSP_DIR=/etc/mango/firmware
 SMC="${BSP_DIR}/mblp.elf"
-PROV="${BSP_DIR}/mblp-prov.elf"
+# Both BIF profiles use the same PLM from images/linux/plm.elf.
+PLM="${IMG_DIR}/plm.elf"
 # scripts/program.sh's FPT_FILE default - outside the project, hence an option
 FPT="${BSP_DIR}/fpt.bin"
 # The deployed boot.scr, not the one this project builds: mango-bsp owns what the
 # board runs at 0x20000, so the package ships that copy.
 BOOTSCR="${BSP_DIR}/boot.scr"
-# The injector for mblp-prov.elf's key slot, from the same mango-bsp directory. It
+# The injector for mblp.elf's key slot, from the same mango-bsp directory. It
 # ships in the package: the Key Manager has neither mango-bsp nor a toolchain.
 FWTOOL="${BSP_DIR}/fw-tool.py"
-# Oldest mango-bsp release accepted, as the date in its version (1.0.0-261007).
-# Bump it when the package names an artifact an older release does not produce.
-# 261007: mblp-prov.elf adds revoke IDs to an already-burned REVOKE_ID row,
-# which key_manager.sh re-provisioning relies on.
-BSP_MIN=261007
+# 261130 fixes the first burn to one plan and publishes the MBIC INIT capability record.
+BSP_MIN=261130
 OUT="${PROJ}/non-secured_image.zip"
 STAGE="${SCRIPT_DIR}/_pkg"
 # --no-zip: stop after the manifest and leave the staged tree. Used by
-# scripts/wrap-package.sh --secured, which archives it itself.
+# scripts/secure_boot/collect-signing-materials.sh, which archives it itself.
 NO_ZIP=0
+CLK_FREQ=""
+SMC_REASON="BSP default"
 VERBOSE=0
 
 # shellcheck source=_steplib.sh
@@ -93,7 +94,7 @@ sb_step_collect() {
     # mango-bsp installs these.
     BSP_DIR=/etc/mango/firmware
     SMC=${SB_PKG_SMC:-${BSP_DIR}/mblp.elf}
-    PROV=${SB_PKG_PROV:-${BSP_DIR}/mblp-prov.elf}
+    PLM="${IMG_DIR}/plm.elf"
     FPT=${SB_PKG_FPT:-${BSP_DIR}/fpt.bin}
     # Tool and ELF are one pair: the tool writes the bit order, hex conversion and CRC
     # window the ELF's reader checks. A mismatched pair burns at the wrong offset.
@@ -120,11 +121,11 @@ sb_step_collect() {
     mkdir -p "$STAGE"/{bifs,nonsecured} \
         "$STAGE"/common/{pdi_files,files} \
         "$STAGE"/mblp/files \
-        "$STAGE"/mblp_prov/files \
         "$STAGE"/images/linux
 
-    # A directory says who reads it: common/ both images, mblp/ the product image,
-    # mblp_prov/ the provisioning one. Shared PL partitions live in common/.
+    # A directory says who reads it: common/ both images, mblp/ the product image's
+    # own partitions plus mblp.elf, the SMC ELF both images load. The Key Manager
+    # injects the init key blob into its own working copy, never into this tree.
 
     # ------------------------------------------------------------------- common
     # The PL/PMC set comes from the XSA's own BIF, not from here - it varies per board.
@@ -142,34 +143,41 @@ sb_step_collect() {
     # Product image only. mango-bsp's r5-0 ELF lands as mblp.elf, the BIFs' name for it.
     # u-boot.dtb is the U-Boot DT, not the Linux system.dtb. PetaLinux builds it
     # only with CONFIG_SUBSYSTEM_UBOOT_EXT_DTB=y (set by init-plnx-config.sh).
-    for f in plm.elf bl31.elf u-boot.elf u-boot.dtb; do
+    for f in bl31.elf u-boot.elf u-boot.dtb; do
         [ -f "${IMG_DIR}/${f}" ] || sb_die "missing ${IMG_DIR}/${f} - run petalinux-build first."
         cp "${IMG_DIR}/${f}" "${STAGE}/mblp/files/"
     done
 
+    [ -f "$PLM" ] || sb_die "product PLM not found: $PLM - run petalinux-build first"
+    cp "$PLM" "${STAGE}/common/files/plm.elf"
+    local plm_receipt="${IMG_DIR}/plm.field-nvm-init-verifier.sha256"
+    [ -f "$plm_receipt" ] || sb_die "Missing $plm_receipt: rebuild plm-firmware with field NVM and the PLM verifier enabled (see recipes-bsp/plm/README.md)"
+    local plm_digest
+    plm_digest=$(sha256sum "${STAGE}/common/files/plm.elf") || sb_die "cannot hash the staged PLM"
+    [ "${plm_digest%% *}" = "$(cat "$plm_receipt")" ] || sb_die "staged plm.elf does not match the field and INIT verifier build"
+    cp "$plm_receipt" "${STAGE}/common/files/plm.field-nvm-init-verifier.sha256"
+
     [ -f "$SMC" ] || sb_die "product ELF not found: $SMC (override with --smc)"
     cp "$SMC" "${STAGE}/mblp/files/mblp.elf"
-
-    # ----------------------------------------------------------------- mblp_prov
-    # Only what it does not share with the product image - the rest is in common/.
-    [ -f "${IMG_DIR}/plm-prov.elf" ] || {
-        echo "ERROR: missing ${IMG_DIR}/plm-prov.elf" >&2
-        echo "       Build it:  petalinux-build -c plm-firmware-efuse" >&2
-        echo "       (do NOT substitute plm.elf - the product PLM cannot serve eFUSE writes.)" >&2
-        exit 1
-    }
-    cp "${IMG_DIR}/plm-prov.elf" "${STAGE}/mblp_prov/files/"
+    if [ -n "${SB_PKG_CLK:-}" ]; then
+        python3 "$FWTOOL" "${STAGE}/mblp/files/mblp.elf" set clk "$SB_PKG_CLK" \
+            || sb_die "failed to set product SMC clock"
+        clock_readback=$(python3 "$FWTOOL" "${STAGE}/mblp/files/mblp.elf" get clk) \
+            || sb_die "failed to read product SMC clock"
+        grep -Eq "^[[:space:]]*freq_sel[[:space:]]*:[[:space:]]*[0-9]+ \(${SB_PKG_CLK}MHz\)$" <<< "$clock_readback" \
+            || sb_die "product SMC clock readback mismatch"
+    fi
 
     # No base PDI: both images build from the decomposed cdo/rnpi/rcdo in
     # common/pdi_files/, so they cannot disagree about the PL design. Saves ~20MB too.
-
-    [ -f "$PROV" ] || sb_die "provisioning ELF not found: $PROV (override with --prov)"
-    cp "$PROV" "${STAGE}/mblp_prov/files/mblp-prov.elf"
 
     # --------------------------------------------------------------- common tool
     # A program, not a material. In common/ root so no BIF glob takes it for a partition.
     [ -f "$FWTOOL" ] || sb_die "injection tool not found: $FWTOOL (override with --fw-tool)"
     install -m 0755 "$FWTOOL" "${STAGE}/common/fw-tool.py"
+    # Keep the exact footer implementation with the signing materials. It is
+    # applied only after the final production image has been signed/checked.
+    install -m 0755 "${SB_DIR}/../gen_sha_footer.py" "${STAGE}/common/gen_sha_footer.py"
 
     # -------------------------------------------------------------- images/linux
     # The flash side, untouched: never signed, never rebuilt, same for every key set.
@@ -227,11 +235,9 @@ This package carries no flashing tool - it carries the files. Notes on order 3:
     bifs/bootgen_provision_secured.bif.
 EOF
 
-    # Sources of the two mango-bsp ELFs, for the manifest. They are the only inputs
-    # that do not come from this project, so where they came from is worth keeping.
     {
+        printf 'plm_src=%s\n' "$(readlink -f "$PLM")"
         printf 'mblp_src=%s\n' "$(readlink -f "$SMC")"
-        printf 'prov_src=%s\n' "$(readlink -f "$PROV")"
         printf 'fpt_src=%s\n' "$(readlink -f "$FPT")"
         printf 'fwtool_src=%s\n' "$(readlink -f "$FWTOOL")"
         printf 'bootscr_src=%s\n' "$(readlink -f "$BOOTSCR")"
@@ -244,7 +250,6 @@ EOF
     printf '  common/files     : %s\n' "$(staged_list "${STAGE}/common/files")"
     printf '  images/linux     : %s\n' "$(staged_list "${STAGE}/images/linux")"
     printf '  mblp/files       : %s\n' "$(staged_list "${STAGE}/mblp/files")"
-    printf '  mblp_prov/files   : %s\n' "$(staged_list "${STAGE}/mblp_prov/files")"
     printf '  common (tool)    : %s\n' "$(staged_list "${STAGE}/common")"
 }
 
@@ -265,7 +270,7 @@ sb_step_render_bifs() {
     [ -n "$SB_ID_CODE" ] || sb_die "no id_code in the XSA's BIF"
     [ -n "$SB_DEVICE" ] || sb_die "no fpgaDevice in ${XSA_DIR}/xsa.json"
 
-    APP="${STAGE}/mblp_prov/files/mblp-prov.elf"
+    APP="${STAGE}/mblp/files/mblp.elf"
     [ -f "$APP" ] || sb_die "$APP not found - run _pkg_collect.sh first."
 
     # Core from the ELF class, not the file name: an A72 build tagged r5-0 would be
@@ -314,7 +319,7 @@ d
     # An unfilled @SLOT@ means a template grew one this step does not know about;
     # bootgen would fail on the literal path. Comments stripped first - they name slots.
     for f in "${STAGE}"/bifs/*.bif; do
-        if sed 's|//.*||' "$f" | grep -q '@[A-Z0-9_]\+@'; then
+        if grep -q '@[A-Z0-9_]\+@' <<< "$(sed 's|//.*||' "$f")"; then
             sed 's|//.*||' "$f" | grep -n '@[A-Z0-9_]\+@' >&2
             sb_die "$f still contains an unfilled @SLOT@ marker"
         fi
@@ -371,7 +376,7 @@ sb_step_selftest() {
         for p in $want; do
             # anchored on the image header line ("+---Image: <name> [id:...]") so a
             # name cannot be matched by a substring of some other partition's
-            if printf '%s\n' "$layout" | grep -qE "Image: ${p} \["; then
+            if grep -qE "Image: ${p} \[" <<< "$layout"; then
                 printf '    ok      %s\n' "$p"
             else
                 printf '    MISSING %s\n' "$p"
@@ -420,7 +425,7 @@ sb_step_zip() {
     STAGE=${SB_PKG_STAGE:-${BASE_DIR}/_pkg}
     ZIP=${SB_PKG_ZIP:-${PROJ}/non-secured_image.zip}
     # --no-zip: run the guards, write the manifest, leave the staged tree for
-    # wrap-package.sh --secured to tar. Guards are the point, so only the zip is skipped.
+    # collect-signing-materials.sh to tar. Guards are the point, so only the zip is skipped.
     NO_ZIP=${SB_PKG_NO_ZIP:-0}
 
     [ -d "${STAGE}/bifs" ] || sb_die "$STAGE is not staged - run the earlier steps first."
@@ -428,14 +433,14 @@ sb_step_zip() {
     # Declared before the source so a truncated .pkg_sources is caught below, not as an
     # unbound variable halfway through the manifest - or a manifest with a blank field.
     mblp_src=
-    prov_src=
+    plm_src=
     xsa_src=
     fpt_src=
     fwtool_src=
     bootscr_src=
     # shellcheck source=/dev/null
     . "${STAGE}/.pkg_sources"
-    for v in mblp_src prov_src xsa_src fpt_src fwtool_src bootscr_src; do
+    for v in mblp_src plm_src xsa_src fpt_src fwtool_src bootscr_src; do
         [ -n "${!v}" ] || sb_die "${STAGE}/.pkg_sources has no ${v} - re-run step 2."
     done
 
@@ -460,13 +465,13 @@ sb_step_zip() {
     fi
     echo "  ok  no keys/ in the package root"
 
-    # Warn, not fail - mblp-prov.elf is reported separately below. Low-variety runs
+    # Warn, not fail - mblp.elf is reported separately below. Low-variety runs
     # dropped: binary padding reads as 'AAAA...'. Threshold 8 distinct of 64.
     echo
     echo "== 64-hex scan =="
     while IFS= read -r f; do
         rel=${f#"$STAGE"/}
-        [ "$rel" = mblp_prov/files/mblp-prov.elf ] && continue
+        [ "$rel" = mblp/files/mblp.elf ] && continue
         # a re-run on an already-staged tree would otherwise flag its own manifest,
         # which records the .efuse_keys sha256
         [ "$rel" = manifest.txt ] && continue
@@ -481,9 +486,9 @@ sb_step_zip() {
         printf '  WARN  64-hex string found in %s\n' "$rel"
     done < <(grep -ralE '[0-9A-Fa-f]{64}' "$STAGE" 2> /dev/null | sort)
 
-    mapfile -t APP_HEX < <(strings -a "${STAGE}/mblp_prov/files/mblp-prov.elf" \
+    mapfile -t APP_HEX < <(strings -a "${STAGE}/mblp/files/mblp.elf" \
         | grep -xE '[0-9A-Fa-f]{64}' | sort -u)
-    printf '  mblp-prov.elf: %d 64-hex string(s)\n' "${#APP_HEX[@]}"
+    printf '  mblp.elf: %d 64-hex string(s)\n' "${#APP_HEX[@]}"
 
     # ------------------------------------------- .efuse_keys section state
     # This, not the hex scan, decides it: the injector writes raw bytes, not strings.
@@ -494,9 +499,8 @@ sb_step_zip() {
                  print $4, $5, f; exit }'
     }
 
-    # The product and the provisioning ELF differ by this section and little else, so
-    # each is checked for the one it must have - a swapped --smc/--prov is silent.
-    APP_ELF="${STAGE}/mblp_prov/files/mblp-prov.elf"
+    # mblp.elf is the init injection target too: it must ship an allocated, empty slot.
+    APP_ELF="${STAGE}/mblp/files/mblp.elf"
     EK_STATE=absent
     EK_SHA=-
     EK_SIZE=0
@@ -507,15 +511,13 @@ sb_step_zip() {
         EK_FLAGS=${EK_FLAGS:-none}
     fi
 
-    # No allocated slot means the Key Manager has nowhere to inject - which is what a
-    # product ELF looks like here: a linker leftover, 0 bytes and not ALLOC.
+    # It must have an allocated slot for Key Manager injection.
     case "$EK_FLAGS" in *A*) ek_alloc=1 ;; *) ek_alloc=0 ;; esac
     if [ "$EK_SIZE" -eq 0 ] || [ "$ek_alloc" -eq 0 ]; then
         [ -n "${ek_off:-}" ] && EK_STATE="empty section header"
         printf '  .efuse_keys : %s, %d bytes, flags=%s\n' "$EK_STATE" "$EK_SIZE" "$EK_FLAGS"
         echo "ERROR: ${APP_ELF##*/} has no allocated .efuse_keys slot." >&2
-        echo "       The provisioning ELF carries a 328-byte ALLOC section; the product" >&2
-        echo "       one carries an empty header. Check --prov is not the product ELF." >&2
+        echo "       Check --smc names the product ELF with an unprogrammed key slot." >&2
         exit 1
     fi
 
@@ -543,17 +545,23 @@ sb_step_zip() {
             ;;
     esac
 
-    # The mirror check: an allocated slot in the product ELF means the provisioning
-    # ELF was staged as the product one, and the product image would ship a key slot.
+    # Product placeholders are valid, but injected keys must never ship in mblp.
     MBLP_ELF="${STAGE}/mblp/files/mblp.elf"
-    read -r _ g_size g_flags < <(ek_section "$MBLP_ELF")
+    MBLP_EK_STATE=absent
+    read -r g_off g_size g_flags < <(ek_section "$MBLP_ELF")
     if [ -n "${g_size:-}" ] && [ $((16#$g_size)) -gt 0 ] && [ "${g_flags:-}" != "${g_flags#*A}" ]; then
-        printf '  mblp        : .efuse_keys %d bytes, flags=%s\n' "$((16#$g_size))" "$g_flags"
-        echo "ERROR: ${MBLP_ELF##*/} has an allocated .efuse_keys slot." >&2
-        echo "       That is the provisioning ELF - check --smc and --prov are not swapped." >&2
-        exit 1
+        g_bin=$(mktemp)
+        dd if="$MBLP_ELF" bs=1 skip=$((16#$g_off)) count=$((16#$g_size)) status=none of="$g_bin"
+        if [ "$(wc -c < "$g_bin")" -ne "$((16#$g_size))" ] ||
+            [ "$(tr -d '\377' < "$g_bin" | wc -c)" -ne 0 ]; then
+            rm -f "$g_bin"
+            echo "ERROR: ${MBLP_ELF##*/} has a programmed or incomplete .efuse_keys section." >&2
+            exit 1
+        fi
+        rm -f "$g_bin"
+        MBLP_EK_STATE=unprogrammed
     fi
-    printf '  mblp        : no allocated .efuse_keys slot (correct)\n'
+    printf '  mblp        : .efuse_keys %s\n' "$MBLP_EK_STATE"
 
     # ----------------------------------------------------------------- manifest
     echo
@@ -589,21 +597,25 @@ sb_step_zip() {
         printf 'petalinux      : %s\n' "${PLNX_VER:-unknown}"
         printf 'meta-mango     : %s\n' "$MM_VER"
         printf 'mango-bsp      : %s\n' "${BSP_VER:-unknown}"
-        printf 'mblp.elf       : sha256=%s  mtime=%s\n' "$(fp "$mblp_src")" "$(mt "$mblp_src")"
-        printf 'mblp.elf src   : %s\n' "$mblp_src"
-        printf 'mblp-prov.elf  : sha256=%s  mtime=%s\n' "$(fp "$prov_src")" "$(mt "$prov_src")"
-        printf 'mblp-prov.elf src: %s\n' "$prov_src"
+        # sha256 of the staged copy, not a re-read of the source path; mtime is the source's.
+        printf 'plm.elf        : sha256=%s  mtime=%s\n' "$(fp "${STAGE}/common/files/plm.elf")" "$(mt "$plm_src")"
+        printf 'plm.elf src    : %s\n' "$plm_src"
+        printf 'mblp.elf       : sha256=%s  mtime=%s\n' "$(fp "${STAGE}/mblp/files/mblp.elf")" "$(mt "$mblp_src")"
+        printf 'mblp.elf slot  : %s\n' "$MBLP_EK_STATE"
+        printf 'mblp.elf clk   : %s\n' "${SB_PKG_CLK:-unchanged}"
+        printf 'mblp.elf src   : %s\n' "$(readlink -f "$mblp_src")"
+        printf 'mblp.elf choice: %s\n' "$SB_PKG_SMC_REASON"
         printf 'fpt.bin src    : %s\n' "$fpt_src"
         printf 'boot.scr src   : %s\n' "$bootscr_src"
         # The injector, pinned like the ELF it writes into: the two are one contract, and
         # a mismatched pair burns at the wrong offset. This line shows the pair.
-        printf 'fw-tool.py     : sha256=%s  mtime=%s\n' "$(fp "$fwtool_src")" "$(mt "$fwtool_src")"
+        printf 'fw-tool.py     : sha256=%s  mtime=%s\n' "$(fp "${STAGE}/common/fw-tool.py")" "$(mt "$fwtool_src")"
         printf 'fw-tool.py src : %s\n' "$fwtool_src"
         printf 'generated      : %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
         echo
         # What the injection will overwrite, and proof of what it held at handover. The
         # sha256 is the useful field - it pins the contents whatever the encoding.
-        echo "--- mblp-prov.elf key slot at handover ---"
+        echo "--- mblp.elf key slot at handover ---"
         printf '.efuse_keys    : %s\n' "$EK_STATE"
         printf '.efuse_keys sz : %d bytes, flags=%s\n' "$EK_SIZE" "$EK_FLAGS"
         printf '.efuse_keys sha256: %s\n' "$EK_SHA"
@@ -616,7 +628,7 @@ sb_step_zip() {
         echo
         echo "--- files ---"
         # sorted so two packages built from the same materials diff cleanly
-        (cd "$STAGE" && find bifs common mblp mblp_prov images nonsecured -type f | sort \
+        (cd "$STAGE" && find bifs common mblp images nonsecured -type f | sort \
             | while IFS= read -r f; do printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$f"; done)
     } > "$MANIFEST"
 
@@ -638,7 +650,7 @@ sb_step_zip() {
     mkdir -p "$(dirname "$ZIP")"
     # Named entries, not '.', so .pkg_sources stays out and the archive gets no
     # top-level directory - _pkg_unpack.sh chooses the destination with 'unzip -d'.
-    (cd "$STAGE" && zip -q -r -X "$ZIP" manifest.txt bifs common mblp mblp_prov images nonsecured)
+    (cd "$STAGE" && zip -q -r -X "$ZIP" manifest.txt bifs common mblp images nonsecured)
 
     printf '  %s (%s)\n' "$ZIP" "$(du -h "$ZIP" | cut -f1)"
 }
@@ -649,7 +661,7 @@ Usage: files/_make_zip.sh [options]   (from scripts/secure_boot/)
 
 Runs, in order:
   1. unpack board XSA        the partition files and the XSA's own BIF
-  2. collect materials       only what a BIF names, into common/ mblp/ mblp_prov/
+  2. collect materials       only what a BIF names, into common/ mblp/
   3. render BIFs             board file names resolved, package-relative paths
   4. non-secured self-test   build both images without keys; prove nothing is lost
   5. manifest + zip          sha256 every file, guard against key material, pack
@@ -657,8 +669,6 @@ Runs, in order:
 Options:
   --smc  <path>   ELF for the r5-0 partition of the golden image
                   (default: $SMC)
-  --prov <path>   eFUSE provisioning app ELF - the one with the .efuse_keys slot
-                  (default: $PROV)
   --fpt  <path>   flash partition table for program.sh -f
                   (default: $FPT)
   --boot-scr <p>  u-boot script for program.sh -f (default: $BOOTSCR)
@@ -673,16 +683,19 @@ Options:
                   (default: files/_pkg)
   --no-zip        run every check and write the manifest, but leave the staged
                   tree instead of zipping it. For a caller that packages the
-                  tree itself - scripts/wrap-package.sh --secured does this.
+                  tree itself - scripts/secure_boot/collect-signing-materials.sh
+                  does this.
   -v, --verbose   stream each step's output instead of only PASS/FAIL
   -h, --help      this text
 
-The two ELFs come from mango-bsp's $BSP_DIR, not from this project, and
-are staged as mblp.elf / mblp-prov.elf whatever they are called there - the
-rendered BIFs are written against the package layout. Which mango-bsp they came
-from is checked against --bsp-min and recorded in manifest.txt, because they are
-the inputs the Key Manager cannot rebuild. The provisioning ELF is the one whose
-.efuse_keys section is allocated; both are checked, so a swap cannot pass.
+Both images use the product PLM from $PLM. Build plm-firmware with
+MB_FIELD_NVM_WRITE_ALL=1 and MB_FIELD_PLM_VERIFIER=1 and keep the matching
+plm.field-nvm-init-verifier.sha256 alongside plm.elf.
+
+The product SMC comes from mango-bsp's $BSP_DIR and is staged once as
+mblp/files/mblp.elf; both images load it.
+Its mango-bsp release is checked against --bsp-min and recorded in manifest.txt.
+The ELF requires an allocated, unprogrammed .efuse_keys slot.
 
 No key is read and none is written. The zip is checked for key material before
 it is created, and the package deliberately ships without a keys/ directory:
@@ -696,12 +709,17 @@ EOF
 # shellcheck disable=SC2034
 while [ $# -gt 0 ]; do
     case "$1" in
-        --smc)
-            SMC=${2:?--smc needs a path}
+        --clk)
+            CLK_FREQ=${2:?--clk needs 250, 238, or 227}
+            case "$CLK_FREQ" in
+                250|238|227) ;;
+                *) sb_die "clock must be 250, 238, or 227" ;;
+            esac
             shift 2
             ;;
-        --prov)
-            PROV=${2:?--prov needs a path}
+        --smc)
+            SMC_REASON="explicit --smc"
+            SMC=${2:?--smc needs a path}
             shift 2
             ;;
         --fpt)
@@ -760,7 +778,7 @@ sb_colors
 
 # ------------------------------------------------------------------ preflight
 sb_pf_init
-sb_pf_tools bootgen unzip zip sha256sum readelf strings sed grep
+sb_pf_tools bootgen unzip zip sha256sum readelf strings sed grep python3
 
 if [ -d "$IMG_DIR" ]; then
     sb_pf_ok "project: $PROJ"
@@ -773,23 +791,17 @@ else
     sb_pf_bad "${PROJ}/project-spec/hw-description/system.xsa not found"
 fi
 
-# First, because the release decides what the two ELFs are called: "wrong
-# release" beats "mblp-prov.elf not found" from one that names it differently.
 sb_pf_bsp_min "$BSP_MIN"
 
-# Before the XSA unpack spends a minute, because these are the ones a Developer
-# forgets: two come from another repo, the third needs an unfamiliar recipe.
-for f in "$SMC" "$PROV" "${IMG_DIR}/plm-prov.elf" "$FPT" "$FWTOOL" "$BOOTSCR"; do
+for f in "$SMC" "$PLM" "$FPT" "$FWTOOL" "$BOOTSCR"; do
     if [ -f "$f" ]; then
         sb_pf_ok "$(basename "$f"): $f"
     else
         sb_pf_bad "$(basename "$f") not found: $f"
-        [ "$f" = "${IMG_DIR}/plm-prov.elf" ] \
-            && sb_pf_cmd "Please run:" "petalinux-build -c plm-firmware-efuse"
         [ "$f" = "$FPT" ] \
             && sb_pf_hint "program.sh -f writes it at offset 0x0; override with --fpt"
         [ "$f" = "$FWTOOL" ] \
-            && sb_pf_hint "mango-bsp installs it beside mblp-prov.elf; override with --fw-tool"
+            && sb_pf_hint "mango-bsp installs it beside mblp.elf; override with --fw-tool"
     fi
 done
 
@@ -817,15 +829,15 @@ STEPS=(
 
 # Paths reach the steps through the environment rather than as step arguments,
 # which _steplib.sh word-splits.
+export SB_PKG_SMC_REASON="$SMC_REASON"
+export SB_PKG_CLK="$CLK_FREQ"
 export SB_PKG_STAGE="$STAGE"
 export SB_PKG_SMC="$SMC"
-export SB_PKG_PROV="$PROV"
 export SB_PKG_FPT="$FPT"
 export SB_PKG_FWTOOL="$FWTOOL"
 export SB_PKG_BOOTSCR="$BOOTSCR"
 export SB_PKG_ZIP="$OUT"
 export SB_PKG_NO_ZIP="$NO_ZIP"
-# Set by preflight; the manifest records which mango-bsp the two ELFs came from.
 export SB_PKG_BSP_VER="${SB_BSP_VER:-}"
 
 RUN_ID=$(date '+%Y%m%d-%H%M%S')
@@ -835,7 +847,7 @@ mkdir -p "$LOG_DIR"
 printf '%s== non-secured package ==%s\n' "$C_BLD" "$C_OFF"
 printf 'project      : %s\n' "$PROJ"
 printf 'golden elf   : %s\n' "$SMC"
-printf 'prov elf     : %s\n' "$PROV"
+printf 'plm          : %s\n' "$PLM"
 printf 'fw tool      : %s\n' "$FWTOOL"
 if [ "$NO_ZIP" -eq 1 ]; then
     printf 'package      : (--no-zip) %s\n' "$STAGE"

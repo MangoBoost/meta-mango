@@ -53,7 +53,7 @@ Options (after -- when called through mango-build.sh):
   --clk MHZ        SMC clock: 250, 238 or 227
   --enable-emmc    ext4 rootfs on eMMC instead of initramfs
   --clean          run clean-build.sh on the project first
-  --secured        also build the secure boot package (needs bootgen)
+  --secured        also collect the secure boot signing materials (needs bootgen)
   --json FILE      read and save answers in FILE (set by mango-build.sh)
   --batch          with --json, use saved answers without asking
   -h, --help       this help
@@ -217,7 +217,7 @@ EOF
 
     if [ "$secured" = 1 ]; then
         unzip -l "${XSA:-$PROJ_DIR/project-spec/hw-description/system.xsa}" 2> /dev/null | grep -q '\.bif$' \
-            || die "--secured: this XSA has no BIF, so the secure boot package cannot be built"
+            || die "--secured: this XSA has no BIF, so the signing materials cannot be built"
         command -v bootgen > /dev/null 2>&1 || die "--secured: bootgen is not in PATH (Vitis 2025.2.1)"
     fi
 
@@ -265,8 +265,7 @@ petalinux-package boot --uboot --force --add $FIRMWARE --file-attribute core=r5-
 "$SCRIPT_DIR/package-images.sh" ${CLK:+--clk "$CLK"}
 
 if [ "$secured" = 1 ]; then
-    petalinux-build -c plm-firmware-efuse
-    "$SCRIPT_DIR/wrap-package.sh" -p "$PROJ_DIR" --secured
+    "$SCRIPT_DIR/secure_boot/collect-signing-materials.sh" -p "$PROJ_DIR" ${CLK:+--clk "$CLK"}
     "$SCRIPT_DIR/validate-package.sh"
 fi
 

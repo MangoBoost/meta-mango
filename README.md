@@ -66,7 +66,9 @@ The `mango-bsp` column is the oldest package version the machine works with.
    - `--clk MHZ`      — SMC clock: 250, 238 or 227 (default: unchanged).
    - `--enable-emmc`  — use an EXT4 rootfs on `/dev/mmcblk0p2` instead of initramfs.
    - `--secured`      — also stage the secure boot signing materials
-     (`deliverable/<date>_<machine>-secured-img.tgz`); see
+     (`deliverable/<date>_<machine>-signing-materials.tgz`). `plm.elf`
+     must be built with the product PLM switches on; see
+     [`meta-mango-xilinx/recipes-bsp/plm/README.md`](meta-mango-xilinx/recipes-bsp/plm/README.md) and
      [`meta-mango-xilinx/scripts/secure_boot/README.md`](meta-mango-xilinx/scripts/secure_boot/README.md).
    - `--clean`        — distclean the project first.
 

@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 MangoBoost, Inc.
 set -uo pipefail
 
 # Key Manager: the two images a card is flashed with, for a first burn or a re-burn.
@@ -10,31 +11,28 @@ set -uo pipefail
 #   ./key_manager.sh --revoke <N> <state>                         revoke IDs 0..N in an existing state
 #   ./key_manager.sh --init <state>                               blank card, first provisioning
 #   ./key_manager.sh <before-state> <after-state>                 provisioned card, move to a new state
-#
-# A project is any directory under files/workspaces/ (the name is free: boostx, boostx-acme, ...).
-# A state is <project>/<package name>/ - one Developer package, the key set the card holds
-# (or will hold) with it, and the flash tar that gets it there. The first state of a
-# project gets a new key set; every later one copies the keys of the project's latest
-# state, and a name that is taken gets -1, -2, ... appended.
+
+# Projects live under files/workspaces/; legacy states use material digests and explicit source keys.
 # Bare key trees still work in place of a state dir, with --tgz naming the package.
-#
-# --init burns the key set's red key, PPK0 hash, the pinned IVs and PPK0_WR_LK (and any
-# REVOKE_ID rows its efuse_keys.txt has a value for). No ARMED line is read.
-# A re-burn burns what changed from before to after:
-#   new revoke bits      -> into blank REVOKE_ID rows; images carry the highest revoked ID + 1
-# The AES key, PPK0 and the IVs are burned by the before set and may not change.
-#
-# Output: flash-init-<time>.tar (--init) or flash-update-<time>.tar, in the (after) state
-# dir's out/ (or the current directory for a bare key tree), holding
-#   production_BOOT.BIN  golden  - the image the card boots afterwards
-#   provision_BOOT.BIN   primary - burns the fuses, copies golden to primary, resets
-# See README.md "Provision".
+
+# --init requests red key, PPK0 hash, pinned IVs and populated REVOKE_ID rows; firmware verifies values before AES/PPK locks.
+# Re-burn adds cumulative REVOKE_ID bits (BSP >= 261007 for nonempty rows); AES key, PPK0 and IVs must not change.
+
+# Output: flash-init-<time>.tar (--init) or flash-update-<time>.tar in after-state out/ (cwd for bare keys).
+# SECURED_GOLDEN.BIN boots afterwards; INIT_PROVISION.BIN burns fuses, copies golden to primary, resets; see README.md "Provision".
+# A state dir also gets <state>/<T>-signed/ beside its package, the input of
+# wrap-package.sh --secured; the last line names that command.
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 FILES="${SCRIPT_DIR}/files"
 HELP="${FILES}/_key_manager_lib.py"
 SIGN="${FILES}/_sign_secure_boot.sh"
 JTAG="${SCRIPT_DIR}/authenticatedJtagImage-rsa.bin"
+# The images by slot: the field image goes to both slots, the provisioning image to
+# primary for one boot.
+GOLDEN_IMG=SECURED_GOLDEN.BIN
+PRIMARY_IMG=SECURED_PRIMARY.BIN
+PROV_IMG=INIT_PROVISION.BIN
 
 die() {
     printf 'key_manager: %s\n' "$*" >&2
@@ -42,36 +40,37 @@ die() {
 }
 say() { printf '%s\n' "$*"; }
 
+MODERN=0
+for arg in "$@"; do
+    case "$arg" in
+        --material|--material=*|--add) MODERN=1 ;;
+        --from|--from=*) [ "${1:-}" = --gen-keys ] || MODERN=1 ;;
+    esac
+done
+if [ "${1:-}" = --init ] && { [ $# -eq 1 ] || [[ "${2:-}" = --* ]]; }; then MODERN=1; fi
+if [ "$MODERN" -eq 1 ]; then
+    exec python3 "$HELP" secure-image "$@"
+fi
+
 # ------------------------------------------------------------- workspaces
-# files/workspaces/<project>/<state>/. <project> is any directory name; <state> is the
-# package name without -secured-img.tgz, with -1, -2, ... appended when that name is
-# already a state of the project. A re-provision names two states, before and after:
-# the after's keys/ was copied from the project's latest state by --gen-keys and then
-# edited by hand. Directory creation order is the card's history.
-#   <state>/<package>-secured-img.tgz   the package
-#   <state>/keys/                       the key set. The only copy: back it up off this checkout
-#   <state>/out/                        flash-*.tar and the notes of every run that targeted this state
-#   <state>/.work/                      work trees, key copies shredded on exit
-#   <state>/workspace.txt               PROJECT, STATE, PACKAGE, CREATED, FROM, PSK_FPR   history.log  one line per action
-# A bare key tree (secret_key.txt at its top) is still accepted wherever a state dir is,
-# with --tgz naming the package.
+
+# Legacy states store the archive, keys/, out/ and workspace.txt under a digest name,
+# and <state>/<T>-signed/: the last run's signed result, for wrap-package.sh --secured.
+# Current secure-image uses only the caller's explicit --material, --from and --out.
 WS_ROOT="${FILES}/workspaces"
 WS_FORMAT='mango-key-manager-workspace/2'
 
 is_workspace() { [ -f "${1}/workspace.txt" ] || [ -f "${1}/keys/secret_key.txt" ]; }
-# <date>_<machine>-secured-img.tgz -> <date>_<machine>
+# <date>_<machine>-signing-materials.tgz -> <date>_<machine>
 tgz_state() {
     local b
     b=$(basename "$1")
-    [[ "$b" =~ ^([0-9]{6}_.+)-secured-img\.tgz$ ]] || return 1
+    [[ "$b" =~ ^([0-9]{6}_.+)-signing-materials\.tgz$ ]] || return 1
     printf '%s' "${BASH_REMATCH[1]}"
 }
-# The manifest checks every run does, done once more when a package is imported.
+# Name gate (*-signing-materials.tgz only; *-secured-img.tgz is refused), then contents.
 tgz_check() {
-    local mf
-    mf=$(tar xzOf "$1" ./manifest.txt 2> /dev/null) || die "$1: no manifest.txt - not a package this flow can sign from"
-    grep -qE '^id_code[[:space:]]*:.*device=xcvp1202\b' <<< "$mf" \
-        || die "$1: manifest id_code is not device=xcvp1202"
+    python3 "${FILES}/_material.py" "$1" || die "invalid signing materials: $1"
 }
 ws_field() { sed -n -E "s/^${2}[[:space:]]*=[[:space:]]*//p" "${1}/workspace.txt" 2> /dev/null | head -1; }
 ws_log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$2" >> "${1}/history.log"; }
@@ -79,33 +78,12 @@ psk_fpr() { openssl rsa -in "$1" -pubout -outform DER 2> /dev/null | openssl sha
 # The one package in a state dir.
 ws_tgz() {
     local f n=0 hit=''
-    for f in "${1}"/*-secured-img.tgz; do [ -f "$f" ] || continue; n=$((n + 1)); hit=$f; done
+    for f in "${1}"/*-signing-materials.tgz; do [ -f "$f" ] || continue; n=$((n + 1)); hit=$f; done
     [ "$n" -eq 1 ] || return 1
     printf '%s' "$hit"
 }
-# The project's latest state: newest workspace.txt CREATED (mtime of keys/secret_key.txt
-# for a state without one); ties go to the name that sorts last (-2 after -1).
-ws_latest() { # <project-dir>
-    local d best='' bt=0 t
-    for d in "${1}"/*/; do
-        d=${d%/}
-        is_workspace "$d" || continue
-        t=$(date -d "$(ws_field "$d" CREATED)" +%s 2> /dev/null) || t=$(stat -c %Y "${d}/keys/secret_key.txt" 2> /dev/null) || t=0
-        if [ "$t" -gt "$bt" ] || { [ "$t" -eq "$bt" ] && [[ "$d" > "$best" ]]; }; then bt=$t; best=$d; fi
-    done
-    [ -n "$best" ] || return 1
-    printf '%s' "$best"
-}
-
-# --gen-keys <pkg.tgz> --from <project-dir> [gen options]
-#   <project-dir> is files/workspaces/<name>, or just <name>. Made if missing.
-#   The new state is <project-dir>/<package name>/ (-1, -2, ... when taken). Its keys/ is
-#   copied from the project's latest state; a project with no state yet gets a new key
-#   set from the generator (the only case the generator runs, and the only case generator
-#   options such as --efuse-write apply).
-#   An existing keys/ is never handed to the generator and never copied over: on a
-#   provisioned board's tree efuse_keys.txt IS the board state.
-# --gen-keys <keys-dir> [gen options]   a bare key tree, as before.
+# Legacy import: digest-named state under an explicit project, source via --keys-from.
+# --gen-keys <keys-dir> still creates a bare key tree.
 if [ "${1:-}" = --gen-keys ]; then
     shift
     FROM='' TGZ_IN='' REVOKE_UPTO='' KEYS_FROM='' POS=() GEN_OPTS=()
@@ -114,18 +92,17 @@ if [ "${1:-}" = --gen-keys ]; then
             --from) FROM=${2:?--from needs a project directory}; shift 2 ;;
             --revoke) REVOKE_UPTO=${2:?--revoke needs an ID}; shift 2 ;;
             --keys-from) KEYS_FROM=${2:?--keys-from needs a key tree (.tar or directory)}; shift 2 ;;
-            --state) die "--state is gone: a state is named after its package, -1/-2/... when that name is taken" ;;
-            --efuse-write | --keys) GEN_OPTS+=("$1" "${2:?$1 needs a value}"); shift 2 ;;
+            --state) die "--state is gone: a legacy efuse-data is named by its material digest, -1/-2/... when that name is taken" ;;
+            --efuse-write) die "--efuse-write is removed; init chooses its write plan internally" ;;
+            --keys) GEN_OPTS+=("$1" "${2:?$1 needs a value}"); shift 2 ;;
             -*) GEN_OPTS+=("$1"); shift ;;
             *) POS+=("$1"); shift ;;
         esac
     done
     for a in "${POS[@]}"; do
-        if [ -f "$a" ] && tgz_state "$a" > /dev/null; then
+        if [ -f "$a" ]; then
             [ -z "$TGZ_IN" ] || die "two packages given: $TGZ_IN and $a"
             TGZ_IN=$a
-        elif [ -f "$a" ]; then
-            die "$(basename "$a") is not named <date>_<machine>-secured-img.tgz"
         else
             [ -z "$FROM" ] || die "unexpected argument: $a"
             FROM=$a
@@ -135,12 +112,12 @@ if [ "${1:-}" = --gen-keys ]; then
         # bare key tree. _gen_keys.sh cd's into scripts/secure_boot/ first: resolve against the caller's cwd
         [ -n "$FROM" ] || die "--gen-keys needs <pkg.tgz> --from <project-dir>, or a key directory"
         if [ -d "$FROM" ] && is_workspace "$FROM"; then
-            die "$FROM is a state directory. The next state of its project: --gen-keys <pkg.tgz> --from $(dirname "$FROM")"
+            die "$FROM is an efuse-data directory. The next efuse-data of its project: --gen-keys <pkg.tgz> --from $(dirname "$FROM")"
         fi
         exec "${FILES}/_gen_keys.sh" --keys "$(readlink -m "$FROM")" "${GEN_OPTS[@]}"
     fi
     [ -n "$FROM" ] || die "--gen-keys $(basename "$TGZ_IN") needs --from <project-dir>  (files/workspaces/<name>, any name)"
-    PKG_STATE=$(tgz_state "$TGZ_IN")
+    PKG_STATE="material-$(sha256sum "$TGZ_IN" | cut -c1-16)"
     TGZ_IN=$(readlink -f "$TGZ_IN")
     tgz_check "$TGZ_IN"
     # the project directory: a path, or a bare name under files/workspaces/
@@ -151,21 +128,15 @@ if [ "${1:-}" = --gen-keys ]; then
     PROJECT=$(basename "$PROJ_DIR")
     [[ "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "project name '$PROJECT': letters, digits, . _ - only"
     if [ -d "$PROJ_DIR" ] && is_workspace "$PROJ_DIR"; then
-        die "$FROM is a state directory, not a project. The next state of its project: --gen-keys $(basename "$TGZ_IN") --from $(dirname "$PROJ_DIR")"
+        die "$FROM is an efuse-data directory, not a project. The next efuse-data of its project: --gen-keys $(basename "$TGZ_IN") --from $(dirname "$PROJ_DIR")"
     fi
     (umask 077 && mkdir -p "$PROJ_DIR") || die "cannot create $PROJ_DIR"
-    # the project's latest state, if it has one: its keys are what the card holds
-    PREV=$(ws_latest "$PROJ_DIR") || PREV=''
-    if [ -n "$PREV" ]; then
-        for f in secret_key.txt RSA/psk1_rsa.pem RSA/ssk1_rsa.pem efuse_keys.txt; do
-            [ -f "${PREV}/keys/${f}" ] || die "${PREV}/keys is incomplete (missing ${f}) - restore the whole tree from its backup"
-        done
-        [ "${#GEN_OPTS[@]}" -eq 0 ] || die "${PROJECT} already has a key set (${PREV}); generator options (${GEN_OPTS[*]}) do not apply"
-        [ -z "$KEYS_FROM" ] || die "${PROJECT} already has a key set (${PREV}); --keys-from is for a project's first state only"
-    fi
-    # --keys-from: a project's first state from a key set that already exists (a board
-    # provisioned before state directories), as a .tar of the tree or the tree itself.
-    # Taken as it is: its efuse_keys.txt is the board's state and is never regenerated.
+    # Never infer the card's source state from creation time or archive names.
+    for candidate in "$PROJ_DIR"/*/; do
+        if is_workspace "${candidate%/}" && [ -z "$KEYS_FROM" ]; then
+            die "existing project: select source keys explicitly with --keys-from <data>/keys"
+        fi
+    done
     KF_TMP=''
     if [ -n "$KEYS_FROM" ]; then
         [ -e "$KEYS_FROM" ] || die "--keys-from: not found: $KEYS_FROM"
@@ -188,14 +159,14 @@ if [ "${1:-}" = --gen-keys ]; then
         grep -q '^FORMAT[[:space:]]*=[[:space:]]*mango-efuse-keys/1' "${KEYS_SRC}/efuse_keys.txt" \
             || { [ -z "$KF_TMP" ] || rm -rf "$KF_TMP"; die "--keys-from: ${KEYS_SRC}/efuse_keys.txt is not a mango-efuse-keys/1 file"; }
     fi
-    # the state name: the package name, then -1, -2, ... when taken
+    # Digest name, then -1, -2, ... when taken
     STATE=$PKG_STATE
     n=0
     while [ -e "${PROJ_DIR}/${STATE}" ]; do n=$((n + 1)); STATE="${PKG_STATE}-${n}"; done
     WS="${PROJ_DIR}/${STATE}"
     (umask 077 && mkdir -p "${WS}/keys" "${WS}/out") || die "cannot create $WS"
     say "project  : $PROJ_DIR"
-    say "state    : $WS"
+    say "efuse-data    : $WS"
     cp "$TGZ_IN" "${WS}/.$(basename "$TGZ_IN").tmp" && mv "${WS}/.$(basename "$TGZ_IN").tmp" "${WS}/$(basename "$TGZ_IN")" \
         || die "cannot copy $TGZ_IN into $WS"
     SUM=$(sha256sum "${WS}/$(basename "$TGZ_IN")" | cut -d' ' -f1)
@@ -206,9 +177,9 @@ if [ "${1:-}" = --gen-keys ]; then
         printf '%-9s = %s\n' STATE "$STATE"
         printf '%-9s = %s\n' PACKAGE "$PKG_STATE"
         printf '%-9s = %s\n' CREATED "$(date '+%Y-%m-%d %H:%M:%S')"
-        [ -z "$PREV" ] || printf '%-9s = %s\n' FROM "$PREV"
+        [ -z "$KEYS_FROM" ] || printf '%-9s = %s\n' FROM "$KEYS_FROM"
     } > "${WS}/workspace.txt"
-    ws_log "$WS" "created     ${WS}${PREV:+  from ${PREV}}"
+    ws_log "$WS" "created     ${WS}${KEYS_FROM:+  from ${KEYS_FROM}}"
     ws_log "$WS" "package     $(basename "$TGZ_IN")  sha256=${SUM}"
     rc=0
     if [ -n "$KEYS_FROM" ]; then
@@ -218,14 +189,8 @@ if [ "${1:-}" = --gen-keys ]; then
         say "keys     : imported from ${KEYS_FROM}  (taken as the card's state; efuse_keys.txt untouched)"
         ws_log "$WS" "keys        imported from ${KEYS_FROM}  sha256=$(sha256sum "$KEYS_FROM" 2> /dev/null | cut -d' ' -f1)"
         printf '%-9s = %s\n' KEYS_FROM "$KEYS_FROM" >> "${WS}/workspace.txt"
-    elif [ -n "$PREV" ]; then
-        cp -a "${PREV}/keys/." "${WS}/keys/" || die "cannot copy ${PREV}/keys"
-        chmod 600 "${WS}/keys/secret_key.txt" "${WS}/keys/efuse_keys.txt" "${WS}/keys/RSA/"*.pem
-        say "keys     : copied from ${PREV}/keys  (the set the card holds; add revoke bits for the change, never a new secret_key.txt)"
-        ws_log "$WS" "keys        copied from ${PREV}/keys"
-        ws_log "$PREV" "next        ${WS}"
     else
-        say "keys     : first state of ${PROJECT} - a new key set"
+        say "keys     : first efuse-data of ${PROJECT} - a new key set"
         GEN_OUT=$(mktemp) || die "mktemp"
         "${FILES}/_gen_keys.sh" --keys "${WS}/keys" "${GEN_OPTS[@]}" | tee "$GEN_OUT"
         rc=${PIPESTATUS[0]}
@@ -243,20 +208,11 @@ if [ "${1:-}" = --gen-keys ]; then
         FPR=$(psk_fpr "${WS}/keys/RSA/psk1_rsa.pem")
         [ -n "$FPR" ] || die "cannot read ${WS}/keys/RSA/psk1_rsa.pem"
         printf '%-9s = %s\n' PSK_FPR "$FPR" >> "${WS}/workspace.txt"
-        if [ -n "$PREV" ]; then
-            PFPR=$(ws_field "$PREV" PSK_FPR)
-            [ -z "$PFPR" ] || [ "$PFPR" = "$FPR" ] || say "WARNING: psk_fpr differs from ${PREV}/workspace.txt - these are not the same key set"
-        fi
         say ""
-        say "state    : $WS"
+        say "efuse-data    : $WS"
         say "  keys     : ${WS}/keys   psk_fpr ${FPR:0:16}...   (the only copy - back it up off this checkout)"
-        if [ -n "$PREV" ]; then
-            if [ -n "$REVOKE_UPTO" ]; then
-                say "  next     : ./key_manager.sh ${PREV} ${WS}"
-            else
-                say "  next     : ./key_manager.sh --revoke <N> ${WS}   (revoke IDs 0..N), then"
-                say "             ./key_manager.sh ${PREV} ${WS}"
-            fi
+        if [ -n "$KEYS_FROM" ]; then
+            say "  next     : ./key_manager.sh <explicit-before-data> ${WS}"
         else
             say "  next     : ./key_manager.sh --init ${WS}"
         fi
@@ -269,12 +225,12 @@ fi
 if [ "${1:-}" = --revoke ]; then
     N=${2:-}
     ST=${3:-}
-    { [ -n "$N" ] && [ -n "$ST" ] && [ $# -eq 3 ]; } || die "--revoke <N> <state>"
+    { [ -n "$N" ] && [ -n "$ST" ] && [ $# -eq 3 ]; } || die "--revoke <N> <efuse-data>"
     [[ "$N" =~ ^[0-9]+$ ]] || die "--revoke needs a number, got '$N'"
-    { [ -d "$ST" ] && [ -f "${ST}/keys/efuse_keys.txt" ]; } || die "$ST is not a state directory with keys/efuse_keys.txt"
+    { [ -d "$ST" ] && [ -f "${ST}/keys/efuse_keys.txt" ]; } || die "$ST is not an efuse-data directory with keys/efuse_keys.txt"
     ST=$(readlink -f "$ST")
     for t in "${ST}"/out/flash-*.tar; do
-        [ -f "$t" ] && die "$ST already produced $(basename "$t"); make a new state for a new burn: --gen-keys <pkg.tgz> --from $(dirname "$ST") --revoke $N"
+        [ -f "$t" ] && die "$ST already produced $(basename "$t"); make a new efuse-data for a new burn: --gen-keys <pkg.tgz> --from $(dirname "$ST") --revoke $N"
     done
     python3 "$HELP" revoke --file "${ST}/keys/efuse_keys.txt" --upto "$N" || exit 1
     [ -f "${ST}/workspace.txt" ] && ws_log "$ST" "revoke      IDs 0..${N} set in keys/efuse_keys.txt"
@@ -283,43 +239,43 @@ fi
 
 usage() {
     cat << EOF
-Usage: ./key_manager.sh --gen-keys <pkg.tgz> --from <project-dir> [--revoke <N>] [-v] [--efuse-write "<fields>"]
+Usage: ./key_manager.sh --gen-keys <pkg.tgz> --from <project-dir> [--revoke <N>] [-v]
        ./key_manager.sh --gen-keys <pkg.tgz> --from <project-dir> --keys-from <keys.tar|dir>
-       ./key_manager.sh --revoke <N> <state>
-       ./key_manager.sh --init <state>
-       ./key_manager.sh <before-state> <after-state>
+       ./key_manager.sh --revoke <N> <efuse-data>
+       ./key_manager.sh --init <efuse-data>
+       ./key_manager.sh <before-efuse-data> <after-efuse-data>
+       ./key_manager.sh --material <tgz> (--init | --from <data>) --out <directory>
+                        [--revoke id N | --add ppk N | --revoke ppk N]
+                        Publishes <directory>/<T>-signed/ for wrap-package.sh --secured;
+                        <T> is the materials basename without -signing-materials.tgz.
 
-  A project is any directory under files/workspaces/ (boostx, boostx-acme, test, ...).
-  A state is <project>/<package name>/: one Developer package
-  (<date>_<machine>-secured-img.tgz) with the key set the card holds with it.
+  Legacy commands below: a project is any directory under files/workspaces/ (boostx, boostx-acme, test, ...).
+  Signing inputs must be named *-signing-materials.tgz (*-secured-img.tgz is
+  refused) and pass content validation. Filenames never select a source.
 
   --gen-keys <pkg.tgz> --from <project-dir>
-                        a new state in that project (made if missing). The state is named
-                        after the package; -1, -2, ... when that name is taken.
-                          first state of the project  -> a NEW key set (generator options apply)
-                          later states                -> keys/ COPIED from the project's latest
-                                                         state. Then add revoke bits to the copy
-                                                         (--revoke, or edit REVOKE_ID_* rows)
-                        <project-dir> may be a bare name: --from boostx = files/workspaces/boostx
-                        --revoke <N> revokes IDs 0..N in the new state's keys (see below)
-                        --keys-from <keys.tar|dir>  first state only: take an existing key
-                        set (a board provisioned before state dirs) instead of generating
-  --revoke <N> <state>  revoke IDs 0..N in that state's keys/efuse_keys.txt. Revoking an
+                        create a legacy material-<digest> efuse-data (-1/-2 on collision).
+                        New projects generate keys; existing projects require
+                        --keys-from <keys.tar|dir> to select source keys explicitly.
+                        <project-dir> may be a bare name under files/workspaces/.
+                        --revoke <N> adds IDs 0..N to the copied keys.
+  --revoke <N> <efuse-data>  revoke IDs 0..N in that efuse-data's keys/efuse_keys.txt. Revoking an
                         ID revokes every lower one too (the default: a board refusing ID N
                         must not accept an older image either). Bits already set stay.
                         New images are then signed with revoke_id N+1. Refused once the
-                        state has produced a flash tar. N is 0..238: production IDs are
-                        0..239, and 240..255 are reserved and never burned by this tool.
-  --init <state>        first provisioning of a blank card: burns the key set's red key,
-                        PPK0 hash, IVs, PPK0_WR_LK. Output in <state>/out/.
+                        efuse-data has produced a flash tar. N is 0..254; images use IDs 0..255.
+                        The new ID is one above the highest revoked ID.
+  --init <efuse-data>        first provisioning of a blank card: burns the key set's red key,
+                        PPK0 hash and IVs, with automatic AES/PPK write locks. Output in <efuse-data>/out/.
   <before> <after>      re-provision: burns the revoke bits added from before/keys to
                         after/keys, signs with after's package. Output in <after>/out/.
                         Same AES key, RSA pair and IVs in both, or it is refused.
 
-  Output: flash-init-<time>.tar or flash-update-<time>.tar holding production_BOOT.BIN
-          (golden) and provision_BOOT.BIN (primary); notes in out/<time>/FLASH_NOTES.md.
+  Output: flash-init-<time>.tar or flash-update-<time>.tar holding ${GOLDEN_IMG} (golden)
+          and ${PROV_IMG} (primary); notes in out/<time>/FLASH_NOTES.md.
+          A state dir also gets <state>/<T>-signed/ for wrap-package.sh --secured.
 
-Bare key trees (no state dir) still work, with --tgz naming the package:
+Bare key trees (no efuse-data dir) still work, with --tgz naming the package:
        ./key_manager.sh --gen-keys <keys-dir>
        ./key_manager.sh --init <keys-dir> --tgz <pkg.tgz>
        ./key_manager.sh <before-keys-dir> <after-keys-dir> --tgz <pkg.tgz>
@@ -327,17 +283,16 @@ Bare key trees (no state dir) still work, with --tgz naming the package:
 
 Options (not needed normally):
   --dry-run        print what would be burned and stop
-  --tgz <pkg.tgz>  name the package instead of taking the state dir's
-  --user-slot 1    re-provision: burn USER_KEY1 instead of USER_KEY0
+  --tgz <pkg.tgz>  name the package instead of taking the efuse-data dir's
   --proj --work --out --keep-work -v   see README.md
 EOF
 }
 
-INIT=0 WS='' WS_BEFORE='' BEFORE='' AFTER='' USER_SLOT=0 TGZ='' PROJ='' WORK='' OUT='' DRY=0 KEEP=0 VFLAG=()
+INIT=0 WS='' WS_BEFORE='' BEFORE='' AFTER='' TGZ='' PROJ='' WORK='' OUT='' DRY=0 KEEP=0 VFLAG=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        --init) INIT=1; AFTER=${2:?--init needs a state or keys directory}; shift 2 ;;
-        --user-slot) USER_SLOT=${2:?}; shift 2 ;;
+        --init) INIT=1; AFTER=${2:?--init needs an efuse-data or keys directory}; shift 2 ;;
+        --user-slot) die "--user-slot is no longer supported" ;;
         --tgz) TGZ=${2:?}; shift 2 ;;
         --proj) PROJ=${2:?}; shift 2 ;;
         --work) WORK=${2:?}; shift 2 ;;
@@ -359,7 +314,7 @@ if [ -z "$AFTER" ] || { [ "$INIT" -eq 0 ] && [ -z "$BEFORE" ]; }; then
     usage >&2
     exit 2
 fi
-if [ "$INIT" -eq 1 ] && [ -n "$BEFORE" ]; then die "--init takes one state or keys directory"; fi
+if [ "$INIT" -eq 1 ] && [ -n "$BEFORE" ]; then die "--init takes one efuse-data or keys directory"; fi
 # State dirs in place of key trees: keys/ is the tree, the dir's package is the package,
 # out/ takes the results. WS is the dir the results go to (the after state). A state
 # dir and a bare tree are not mixed in one run: the pairing would hide which one the
@@ -368,15 +323,15 @@ if [ -d "$AFTER" ] && is_workspace "$AFTER"; then
     WS=$(readlink -f "$AFTER")
     AFTER="${WS}/keys"
     if [ "$INIT" -eq 0 ]; then
-        { [ -d "$BEFORE" ] && is_workspace "$BEFORE"; } || die "$AFTER is a state directory but $BEFORE is not"
+        { [ -d "$BEFORE" ] && is_workspace "$BEFORE"; } || die "$AFTER is an efuse-data directory but $BEFORE is not"
         WS_BEFORE=$(readlink -f "$BEFORE")
         BEFORE="${WS_BEFORE}/keys"
-        [ "$WS_BEFORE" != "$WS" ] || die "before and after are the same state directory"
+        [ "$WS_BEFORE" != "$WS" ] || die "before and after are the same efuse-data directory"
         PB=$(ws_field "$WS_BEFORE" PROJECT); PA=$(ws_field "$WS" PROJECT)
         [ -z "$PB" ] || [ -z "$PA" ] || [ "$PB" = "$PA" ] || die "before is project '$PB', after is project '$PA'"
     fi
 elif [ "$INIT" -eq 0 ] && [ -d "$BEFORE" ] && is_workspace "$BEFORE"; then
-    die "$BEFORE is a state directory but $AFTER is not. Make the after state with: ./key_manager.sh --gen-keys <pkg.tgz> --from $(dirname "$BEFORE")"
+    die "$BEFORE is an efuse-data directory but $AFTER is not. Make the after efuse-data with: ./key_manager.sh --gen-keys <pkg.tgz> --from $(dirname "$BEFORE")"
 fi
 
 # ------------------------------------------------------------ 0. preconditions
@@ -392,7 +347,6 @@ TS=$(date '+%Y%m%d-%H%M%S')
 PROJ=$(readlink -f "${PROJ:-${PLNX_PROJ:-${SCRIPT_DIR}/../../../..}}")
 [ "$INIT" -eq 1 ] || BEFORE=$(readlink -f "$BEFORE")
 AFTER=$(readlink -f "$AFTER")
-case "$USER_SLOT" in 0 | 1) ;; *) die "--user-slot is 0 or 1" ;; esac
 MODE_TAG=$([ "$INIT" -eq 1 ] && echo init || echo update)
 if [ -n "$WS" ]; then
     # everything a run leaves behind stays inside the (after) state directory
@@ -433,15 +387,15 @@ proj_of() {
 }
 if [ -z "$TGZ" ] && [ -n "$WS" ]; then
     # the (after) state dir's own package - the one the state is named after
-    TGZ=$(ws_tgz "$WS") || die "$WS must hold exactly one *-secured-img.tgz (or name one with --tgz)"
+    TGZ=$(ws_tgz "$WS") || die "$WS must hold exactly one *-signing-materials.tgz (or name one with --tgz)"
 elif [ -z "$TGZ" ]; then
     mapfile -t ROOTS < <({ printf '%s\n' "$PROJ"; for d in "${TREES[@]}"; do proj_of "$d"; done; } | sort -u)
     mapfile -t FOUND < <(for r in "${ROOTS[@]}"; do
         [ -d "$r" ] || continue
-        find "$r" -maxdepth 1 -name '*-secured-img.tgz' -exec readlink -f {} \;
+        find "$r" -maxdepth 1 -name '*-signing-materials.tgz' -exec readlink -f {} \;
     done | sort -u)
     if [ "${#FOUND[@]}" -ne 1 ]; then
-        printf 'key_manager: need exactly one *-secured-img.tgz, found %d. Looked in:\n' "${#FOUND[@]}" >&2
+        printf 'key_manager: need exactly one *-signing-materials.tgz, found %d. Looked in:\n' "${#FOUND[@]}" >&2
         printf '  %s\n' "${ROOTS[@]}" >&2
         [ "${#FOUND[@]}" -gt 0 ] && printf 'found:\n' >&2 && printf '  %s\n' "${FOUND[@]}" >&2
         die "keep one package in one of those directories, or name it with --tgz"
@@ -451,9 +405,8 @@ fi
 TGZ=$(readlink -f "$TGZ")
 safe_path "$TGZ"
 [ -f "$TGZ" ] || die "package not found: $TGZ"
+tgz_check "$TGZ"
 MANIFEST=$(tar xzOf "$TGZ" ./manifest.txt 2> /dev/null) || die "$TGZ: no manifest.txt"
-grep -qE '^id_code[[:space:]]*:.*device=xcvp1202\b' <<< "$MANIFEST" \
-    || die "$TGZ: manifest id_code is not device=xcvp1202 (_sign_secure_boot.sh signs for xcvp1202)"
 # The mango-bsp release the package's mblp-prov.elf came from (YYMMDD in 1.0.0-YYMMDD).
 # From 261007 it adds revoke IDs to a REVOKE_ID row that already has bits.
 # Same release _make_zip.sh's BSP_MIN names; keep the two together.
@@ -482,7 +435,7 @@ PPK_BEFORE=
 # shellcheck source=files/_efuse_iv.sh
 . "${FILES}/_efuse_iv.sh"
 
-AES_CHANGE=0 AES_SLOT='' USER_N=0 ARM='' REVOKE='' PROV_RID=0 PROD_RID=0 KEYSRC_AFTER=''
+ARM='' REVOKE='' PROV_RID=0 PROD_RID=0
 BEFORE_KEY_ID='' AFTER_KEY_ID='' REVOKE_GROW='' REVOKE_HOLES=''
 read_plan() {
     local line
@@ -499,7 +452,6 @@ if [ "$INIT" -eq 1 ]; then
     shred -u "$INIT_REQ" 2> /dev/null || rm -f "$INIT_REQ"
     [ "$rc" -eq 0 ] || exit 1
     read_plan "$PLAN"
-    KEYSRC_AFTER=0xA5C3C5A3
     say "== provision plan: first burn (blank card) =="
     say "  package        : $TGZ"
     say "  keys           : $AFTER   key $AFTER_KEY_ID   PPK ${PPK_AFTER:0:12}"
@@ -510,23 +462,16 @@ else
         --before-key "${BEFORE}/secret_key.txt" --after-key "${AFTER}/secret_key.txt" \
         --ppk-before "$PPK_BEFORE" --ppk-after "$PPK_AFTER" \
         --iv-meta "$SB_METAHEADER_IV0" --iv-plm "$SB_PLM_IV0" \
-        --before-efuse "${BEFORE}/efuse_keys.txt" --after-efuse "${AFTER}/efuse_keys.txt" \
-        --user-slot "$USER_SLOT") || exit 1
+        --before-efuse "${BEFORE}/efuse_keys.txt" --after-efuse "${AFTER}/efuse_keys.txt") || exit 1
     read_plan "$PLAN"
     say "== provision plan: re-provision =="
     say "  package        : $TGZ  (mango-bsp ${PKG_BSP:-unknown})"
     say "  before / after : key $BEFORE_KEY_ID / $AFTER_KEY_ID   PPK ${PPK_BEFORE:0:12}"
-    if [ "$AES_CHANGE" -eq 1 ] && [ -n "$AES_SLOT" ]; then
-        say "  AES            : new key -> $AES_SLOT  (image keysrc efuse_user_key${USER_N} = ${KEYSRC_AFTER:-UNCONFIRMED})"
-    elif [ "$AES_CHANGE" -eq 1 ]; then
-        say "  AES            : already in USER_KEY${USER_N}, not burned again  (image keysrc efuse_user_key${USER_N} = ${KEYSRC_AFTER:-UNCONFIRMED})"
-    else
-        say "  AES            : unchanged (image keysrc efuse_red_key)"
-    fi
+    say "  AES            : unchanged (image keysrc efuse_red_key)"
     say "  revoke         : ${REVOKE:-no new bits}"
     if [ -n "${REVOKE_HOLES:-}" ]; then
         say "  WARNING        : IDs ${REVOKE_HOLES} below the highest revoked ID are NOT revoked. Images signed"
-        say "                   with them still boot. The default is cumulative: ./key_manager.sh --revoke <N> <after-state>"
+        say "                   with them still boot. The default is cumulative: ./key_manager.sh --revoke <N> <after-efuse-data>"
     fi
     if [ -n "$REVOKE_GROW" ]; then
         # an older mblp-prov.elf refuses the whole burn on the board: catch it here
@@ -542,7 +487,6 @@ if [ "$DRY" -eq 1 ]; then
     say "dry run: nothing written."
     exit 0
 fi
-[ -n "$KEYSRC_AFTER" ] || die "the efuse_user_key${USER_N} key-source word is not confirmed (KEYSRC_EFUSE_USER_KEY1 in files/_key_manager_lib.py) - refusing to build an image this script cannot check"
 [ -e "$OUT" ] && die "$OUT already exists"
 [ -e "$TAR" ] && die "$TAR already exists"
 [ -w "$TAR_DIR" ] || die "cannot write the tar into $TAR_DIR"
@@ -556,6 +500,7 @@ mkdir -p "$WORK" || die "cannot create $WORK"
 OUT_TMP="${WORK}/out.tmp"
 mkdir -p "$OUT_TMP"
 PUBLISHED=0
+TAR_TMP=''
 
 # ----------------------------------------------------------------- cleanup
 shred_path() {
@@ -591,6 +536,11 @@ on_exit() {
             printf 'key_manager: FAILED - nothing published. Work tree: %s\n' "$WORK" >&2
             [ -z "$WS" ] || ws_log "$WS" "${MODE_TAG}      FAILED rc=${rc}  work=${WORK}"
         fi
+    fi
+    # A temp tar may hold the clear provision key. Once linked it is the
+    # published tar's inode: unlink it, never shred.
+    if [ -n "$TAR_TMP" ]; then
+        if [ "$TAR_TMP" -ef "$TAR" ]; then rm -f "$TAR_TMP"; else shred_path "$TAR_TMP"; fi
     fi
     exit "$rc"
 }
@@ -653,28 +603,29 @@ if [ -f "${WORK}/authjtag.orig" ]; then cp -p "${WORK}/authjtag.orig" "$JTAG"; e
 ILOG="${RUN1_LOGS}/3-sb_step_inject.log"
 [ -f "$ILOG" ] || die "no inject log at $ILOG"
 LOGARM=$(sed -n -E 's/^[[:space:]]*OK[[:space:]]+armed:[[:space:]]*(.*)$/\1/p' "$ILOG" | head -1 | xargs -n1 | sort | xargs)
-[ "$LOGARM" = "$(echo "$ARM" | xargs -n1 | sort | xargs)" ] || die "inject log arms '$LOGARM', efuse_keys.txt arms '$ARM'"
+EXPECTED_ARM=$(python3 "$HELP" expected-arm --fwtool "${WORK}/run1/common/fw-tool.py" --arm "$ARM") || exit 1
+[ "$LOGARM" = "$EXPECTED_ARM" ] || die "inject log arms '$LOGARM', expected request plus automatic locks '$EXPECTED_ARM'"
 python3 "$HELP" blobcheck --fwtool "${WORK}/run1/common/fw-tool.py" \
     --elf "${WORK}/run1/mblp_prov/files/mblp-prov.elf" --request "${WORK}/keys-run1/efuse_keys.txt" \
     --arm "$ARM" --after-key "${AFTER}/secret_key.txt" || exit 1
 [ "${WORK}/run1/BOOT_PROVISION.BIN" -nt "$ILOG" ] || die "burn image is older than the inject step"
 IMG_PROV=$(grep -cE '^[[:space:]]*image[[:space:]]*$' "${WORK}/run1/bifs/bootgen_provision.bif")
 IMG_PROD=$(grep -cE '^[[:space:]]*image[[:space:]]*$' "${WORK}/run1/bifs/bootgen_secured.bif")
-cp -p "${WORK}/run1/BOOT_PROVISION.BIN" "${OUT_TMP}/provision_BOOT.BIN"
-cp -p "${WORK}/run1/BOOT_SECURED.BIN" "${OUT_TMP}/production_BOOT.BIN"
+cp -p "${WORK}/run1/BOOT_PROVISION.BIN" "${OUT_TMP}/${PROV_IMG}"
+cp -p "${WORK}/run1/BOOT_SECURED.BIN" "${OUT_TMP}/${GOLDEN_IMG}"
 NKY=$(find "${WORK}/keys-run1/AES" -name '*.nky' | wc -l)
 
 say "== verify =="
-python3 "$HELP" imgcheck unsigned "${OUT_TMP}/provision_BOOT.BIN" --images "$IMG_PROV" || exit 1
-python3 "$HELP" imgcheck before "${OUT_TMP}/production_BOOT.BIN" --expect-ppk "$PPK_AFTER" \
+python3 "$HELP" imgcheck unsigned "${OUT_TMP}/${PROV_IMG}" --images "$IMG_PROV" || exit 1
+python3 "$HELP" imgcheck before "${OUT_TMP}/${GOLDEN_IMG}" --expect-ppk "$PPK_AFTER" \
     --images "$IMG_PROD" --revoke-id "$PROD_RID" || exit 1
 python3 "$HELP" jtagcheck "${OUT_TMP}/authenticatedJtagImage-rsa.after.bin" --expect-ppk "$PPK_AFTER" \
     --revoke-id "$PROD_RID" || exit 1
 SCAN_KEYS=(--key "${AFTER}/secret_key.txt" --pem "${AFTER}/RSA/psk1_rsa.pem" --pem "${AFTER}/RSA/ssk1_rsa.pem")
 # the unsigned burn image carries the red key in its key blob, by design
-python3 "$HELP" scan "$OUT_TMP" "${SCAN_KEYS[@]}" --allow "${OUT_TMP}/provision_BOOT.BIN" || exit 1
+python3 "$HELP" scan "$OUT_TMP" "${SCAN_KEYS[@]}" --allow "${OUT_TMP}/${PROV_IMG}" || exit 1
 python3 "$HELP" scan "$WORK" "$RUN1_LOGS" "${SCAN_KEYS[@]}" \
-    --allow "${WORK}/keys-run1" --allow "${OUT_TMP}/provision_BOOT.BIN" \
+    --allow "${WORK}/keys-run1" --allow "${OUT_TMP}/${PROV_IMG}" \
     --allow "${WORK}/run1/BOOT_PROVISION.BIN" --allow "${WORK}/run1/mblp_prov/files/mblp-prov.elf" \
     --allow "${WORK}/run1/flash.tgz" --allow "${WORK}/run1/pmc_data.nky" --list "${WORK}/scan-hits.txt" || exit 1
 PROD_ENC="efuse_red_key, every block"
@@ -682,20 +633,20 @@ GOLDEN_NOTE="Until the burn lands, golden does not boot (the AES row is still bl
 PROV_DESC="UNSIGNED, plaintext: its key blob carries the red key in the clear"
 PROV_SIGN="unsigned (the card has no PPK yet)"
 JTAG_NOTE="\`.after.bin\` (revoke_id ${PROD_RID}) unlocks the card once this burn has landed."
-CHECK_ROWS="| burn request built from the key files: AES_KEY, PPK0_HASH, IVs, PPK0_WR_LK${REVOKE:+, $REVOKE} | PASS |
+CHECK_ROWS="| burn request built from the key files: AES_KEY, PPK0_HASH, IVs${REVOKE:+, $REVOKE}; automatic AES/PPK locks | PASS |
 | _sign_secure_boot.sh --pure | PASS |
 | key blob in mblp-prov.elf == request, crc, masks | PASS |
 | provision image: unsigned, plaintext, ${IMG_PROV} images | PASS |
 | production image: efuse_red_key, PPK == this key set, revoke_id ${PROD_RID} | PASS |
 | AUTH_JTAG message: PPK == this key set, revoke_id ${PROD_RID} | PASS |
-| no key outside provision_BOOT.BIN, logs clean | PASS |"
+| no key outside ${PROV_IMG}, logs clean | PASS |"
 else
 # -------------------------------------------------------------- 1. Run 1
 # The burn image, signed and encrypted for the card as it is now (before keys).
 say "== Run 1: provision image, before keys =="
 copy_tree "$BEFORE" "${WORK}/keys-run1"
 python3 "$HELP" mkrun1 --template "${BEFORE}/efuse_keys.txt" --out "${WORK}/keys-run1/efuse_keys.txt" \
-    --before-key "${BEFORE}/secret_key.txt" --after-key "${AFTER}/secret_key.txt" --aes-slot "$AES_SLOT" \
+    --before-key "${BEFORE}/secret_key.txt" --after-key "${AFTER}/secret_key.txt" \
     --revoke "$REVOKE" --ppk-before "$PPK_BEFORE" --iv-meta "$SB_METAHEADER_IV0" --iv-plm "$SB_PLM_IV0" || exit 1
 sign_run run1-unpack --unpack-only --tgz "$TGZ" --package "${WORK}/run1" --keys "${WORK}/keys-run1"
 for b in bootgen_secured.bif bootgen_provision_secured.bif; do
@@ -725,7 +676,7 @@ LOGARM=$(sed -n -E 's/^[[:space:]]*OK[[:space:]]+armed:[[:space:]]*(.*)$/\1/p' "
 [ "$LOGARM" = "$(echo "$ARM" | xargs -n1 | sort | xargs)" ] || die "inject log arms '$LOGARM', plan arms '$ARM'"
 python3 "$HELP" blobcheck --fwtool "${WORK}/run1/common/fw-tool.py" \
     --elf "${WORK}/run1/mblp_prov/files/mblp-prov.elf" --request "${WORK}/keys-run1/efuse_keys.txt" \
-    --arm "$ARM" --after-key "${AFTER}/secret_key.txt" --aes-slot "$AES_SLOT" || exit 1
+    --arm "$ARM" --after-key "${AFTER}/secret_key.txt" || exit 1
 
 PBIF="${WORK}/run1/bifs/bootgen_provision_secured.bif"
 [ "$(grep -c 'file = mblp_prov/files/mblp-prov.elf' "$PBIF")" -eq 1 ] || die "$PBIF: the app ELF is not named exactly once"
@@ -735,7 +686,7 @@ awk '/^[[:space:]]*image[[:space:]]*$/{inimg=1} inimg&&/name = efuse_prov_ss/{n=
 [ "${WORK}/run1/BOOT_PROVISION_SECURED.BIN" -nt "$ILOG" ] || die "burn image is older than the inject step"
 IMG_PROV=$(grep -cE '^[[:space:]]*image[[:space:]]*$' "$PBIF")
 IMG_PROD=$(grep -cE '^[[:space:]]*image[[:space:]]*$' "${WORK}/run1/bifs/bootgen_secured.bif")
-cp -p "${WORK}/run1/BOOT_PROVISION_SECURED.BIN" "${OUT_TMP}/provision_BOOT.BIN"
+cp -p "${WORK}/run1/BOOT_PROVISION_SECURED.BIN" "${OUT_TMP}/${PROV_IMG}"
 
 # -------------------------------------------------------------- 2. Run 2
 # The image the card boots once the burn has landed (after keys).
@@ -745,21 +696,14 @@ python3 "$HELP" mkrun2 --src "${AFTER}/efuse_keys.txt" --out "${WORK}/keys-run2/
 sign_run run2-unpack --unpack-only --tgz "$TGZ" --package "${WORK}/run2" --keys "${WORK}/keys-run2"
 RBIF="${WORK}/run2/bifs/bootgen_secured.bif"
 cp -p "$RBIF" "${RBIF}.rendered-orig"
-if [ "$AES_CHANGE" -eq 1 ]; then
-    # the AES row still holds the before key: PLM/PMC CDO/metaheader go plaintext,
-    # everything else opens with the user key
-    python3 "$HELP" editbif --src "${RBIF}.rendered-orig" --out "${RBIF}.keysrc" --n "$USER_N" || exit 1
-    python3 "$HELP" setrid --src "${RBIF}.keysrc" --out "$RBIF" --id "$PROD_RID" || exit 1
-else
-    python3 "$HELP" setrid --src "${RBIF}.rendered-orig" --out "$RBIF" --id "$PROD_RID" || exit 1
-fi
+python3 "$HELP" setrid --src "${RBIF}.rendered-orig" --out "$RBIF" --id "$PROD_RID" || exit 1
 # the after message unlocks the card once the burn has landed: the production ID
 export SB_AUTHJTAG_REVOKE_ID="$PROD_RID"
 sign_run run2 --no-unpack --product-only --tgz "$TGZ" --package "${WORK}/run2" \
     --keys "${WORK}/keys-run2" --flash-tgz "${WORK}/run2/flash.tgz"
 unset SB_AUTHJTAG_REVOKE_ID
 cp -p "$JTAG" "${OUT_TMP}/authenticatedJtagImage-rsa.after.bin"
-cp -p "${WORK}/run2/BOOT_SECURED.BIN" "${OUT_TMP}/production_BOOT.BIN"
+cp -p "${WORK}/run2/BOOT_SECURED.BIN" "${OUT_TMP}/${GOLDEN_IMG}"
 cp -p "$RBIF" "${OUT_TMP}/bootgen_secured_after.bif"
 # both runs rewrote the shared AUTH_JTAG file; put the operator's copy back now
 if [ -f "${WORK}/authjtag.orig" ]; then cp -p "${WORK}/authjtag.orig" "$JTAG"; else rm -f "$JTAG"; fi
@@ -778,15 +722,10 @@ shopt -u nullglob
 
 # -------------------------------------------------------------- 3. verify
 say "== verify =="
-python3 "$HELP" imgcheck prov "${OUT_TMP}/provision_BOOT.BIN" --expect-ppk "$PPK_BEFORE" \
+python3 "$HELP" imgcheck prov "${OUT_TMP}/${PROV_IMG}" --expect-ppk "$PPK_BEFORE" \
     --images "$IMG_PROV" --revoke-id "$PROV_RID" || exit 1
-if [ "$AES_CHANGE" -eq 1 ]; then
-    python3 "$HELP" imgcheck after "${OUT_TMP}/production_BOOT.BIN" --expect-ppk "$PPK_AFTER" \
-        --keysrc "$KEYSRC_AFTER" --revoke-id "$PROD_RID" || exit 1
-else
-    python3 "$HELP" imgcheck before "${OUT_TMP}/production_BOOT.BIN" --expect-ppk "$PPK_AFTER" \
-        --images "$IMG_PROD" --revoke-id "$PROD_RID" || exit 1
-fi
+python3 "$HELP" imgcheck before "${OUT_TMP}/${GOLDEN_IMG}" --expect-ppk "$PPK_AFTER" \
+    --images "$IMG_PROD" --revoke-id "$PROD_RID" || exit 1
 python3 "$HELP" jtagcheck "${OUT_TMP}/authenticatedJtagImage-rsa.before.bin" --expect-ppk "$PPK_BEFORE" \
     --revoke-id "$PROV_RID" || exit 1
 python3 "$HELP" jtagcheck "${OUT_TMP}/authenticatedJtagImage-rsa.after.bin" --expect-ppk "$PPK_AFTER" \
@@ -801,23 +740,14 @@ python3 "$HELP" scan "$WORK" "$RUN1_LOGS" "$LAST_LOGS" "${SCAN_KEYS[@]}" \
     --allow "${WORK}/run1/flash.tgz" --allow "${WORK}/run1/pmc_data.nky" \
     --allow "${WORK}/run2/pmc_data.nky" --list "${WORK}/scan-hits.txt" || exit 1
 
-if [ "$AES_CHANGE" -eq 1 ]; then
-    PROD_ENC="PLM, PMC CDO, metaheader plaintext; ${IMG_PROD} images' other partitions efuse_user_key${USER_N}"
-    if [ -n "$AES_SLOT" ]; then
-        GOLDEN_NOTE="Until the burn lands, golden does not boot (its partitions need the new key)."
-    else
-        GOLDEN_NOTE="Golden boots before and after the burn (the key is already in USER_KEY${USER_N}; revoke_id ${PROD_RID} is not revoked)."
-    fi
-else
-    PROD_ENC="efuse_red_key (unchanged AES key), every block"
-    GOLDEN_NOTE="Golden boots before and after the burn (same AES key, revoke_id ${PROD_RID} is not revoked)."
-fi
+PROD_ENC="efuse_red_key (unchanged AES key), every block"
+GOLDEN_NOTE="Golden boots before and after the burn (same AES key, revoke_id ${PROD_RID} is not revoked)."
 PROV_DESC="before red key; its key blob carries the burn"
 PROV_SIGN="before PSK, revoke_id ${PROV_RID}"
 JTAG_NOTE="\`.before.bin\` (revoke_id ${PROV_RID}) unlocks the card before this burn, \`.after.bin\` (revoke_id ${PROD_RID}) after it."
 CHECK_ROWS="| PPK0/IVs unchanged, revoke bits only added (never cleared)${REVOKE_GROW:+; $REVOKE_GROW grows a row already burned} | PASS |
 | Run 1 _sign_secure_boot.sh, verify warnings only for burned fields | PASS |
-| key blob in mblp-prov.elf == request, crc, masks${AES_SLOT:+, $AES_SLOT value} | PASS |
+| key blob in mblp-prov.elf == request, crc, masks | PASS |
 | provision image: efuse_red_key, PPK == before PSK, revoke_id ${PROV_RID}, ${IMG_PROV} images | PASS |
 | provisioning app payload == injected ELF | PARTIAL (payload not decrypted) |
 | production image: ${PROD_ENC}, PPK == after PSK, revoke_id ${PROD_RID} | PASS |
@@ -830,7 +760,7 @@ fi
 if [ "$KEEP" -eq 0 ]; then
     clean_work
     [ "${#CLEAN_FAIL[@]}" -eq 0 ] || die "could not delete: ${CLEAN_FAIL[*]}"
-    python3 "$HELP" scan "$WORK" "${SCAN_KEYS[@]}" --allow "${OUT_TMP}/provision_BOOT.BIN" \
+    python3 "$HELP" scan "$WORK" "${SCAN_KEYS[@]}" --allow "${OUT_TMP}/${PROV_IMG}" \
         || die "key material left in $WORK after cleanup"
     CLEANED="work tree key copies shredded and rescanned clean"
 else
@@ -855,21 +785,21 @@ cat > "${OUT_TMP}/FLASH_NOTES.md" << EOF
 
 | file | signed with | encrypted with | slot |
 |---|---|---|---|
-| production_BOOT.BIN ($(sha production_BOOT.BIN)) | after PSK, revoke_id ${PROD_RID} | ${PROD_ENC} | golden |
-| provision_BOOT.BIN ($(sha provision_BOOT.BIN)) | ${PROV_SIGN} | ${PROV_DESC} | primary |
+| ${GOLDEN_IMG} ($(sha "$GOLDEN_IMG")) | after PSK, revoke_id ${PROD_RID} | ${PROD_ENC} | golden |
+| ${PROV_IMG} ($(sha "$PROV_IMG")) | ${PROV_SIGN} | ${PROV_DESC} | primary |
 
 ## Flash
 
-1. golden <- production_BOOT.BIN
-2. primary <- provision_BOOT.BIN, boot. It burns ${ARM}, copies golden to primary and
+1. golden <- ${GOLDEN_IMG}
+2. primary <- ${PROV_IMG}, boot. It burns ${ARM}, copies golden to primary and
    resets. Keep power until the log shows
    \`key blob: valid\` -> \`burn stage 'values': programmed\` -> \`OSPI GOLDEN COPY: P.1 (golden) -> P.0 (primary)\` -> reset
-3. after the reset both slots hold production_BOOT.BIN. Linux up = done.
+3. after the reset both slots hold ${GOLDEN_IMG}. Linux up = done.
 
-${GOLDEN_NOTE} If production_BOOT.BIN fails to boot after the burn, both slots hold it:
+${GOLDEN_NOTE} If ${GOLDEN_IMG} fails to boot after the burn, both slots hold it:
 recover over JTAG (AUTH_JTAG message).
 $([ "$INIT" -eq 1 ] && echo "
-provision_BOOT.BIN holds the red key in the clear: controlled path only, destroy it after the burn.")
+${PROV_IMG} holds the red key in the clear: controlled path only, destroy it after the burn.")
 
 ## Checks
 
@@ -882,21 +812,88 @@ AUTH_JTAG messages are signed with a PSK: keep them with the key owner. The PLM 
 the revoke_id they carry against the card's REVOKE_ID rows, so a message unlocks one
 state only and is refused once its ID is revoked: ${JTAG_NOTE}
 EOF
-(cd "$OUT_TMP" && find . -type f -printf '%P\n' | sort | xargs sha256sum > "${WORK}/SHA256SUMS" && mv "${WORK}/SHA256SUMS" SHA256SUMS)
+# Notes and AUTH_JTAG material stay with the key owner.
 chmod -R go-rwx "$OUT_TMP"
 mv "$OUT_TMP" "$OUT" || die "cannot publish to $OUT"
 PUBLISHED=1
-tar -cf "$TAR" -C "$OUT" production_BOOT.BIN provision_BOOT.BIN || die "cannot write $TAR"
+TAR_TMP=$(mktemp "${TAR}.tmp.XXXXXX") || die "cannot create temporary tar"
+# on_exit removes TAR_TMP on failure or INT/TERM as well.
+tar --format=ustar --owner=0 --group=0 -cf "$TAR_TMP" -C "$OUT" "$GOLDEN_IMG" "$PROV_IMG" || die "cannot write $TAR"
+ln "$TAR_TMP" "$TAR" || die "cannot publish $TAR"
+rm -f "$TAR_TMP"
+TAR_TMP=''
 chmod 600 "$TAR"
 say ""
 say "RESULT: PASS"
 say "  $TAR"
-say "    production_BOOT.BIN -> golden"
-say "    provision_BOOT.BIN  -> primary   (burns ${ARM}, then copies golden to primary)"
+say "    ${GOLDEN_IMG} -> golden"
+say "    ${PROV_IMG} -> primary   (burns ${ARM}, then copies golden to primary)"
 say "  package: $(basename "$TGZ")"
 say "  notes  : ${OUT}/FLASH_NOTES.md (checks and hashes, kept out of the tar)"
+# write_signed <dir>: this run's result in the shape wrap-package.sh --secured reads.
+# Everything is a copy of what out/ just published.
+write_signed() {
+    local d=$1 sums
+    mkdir -p "${d}/signing" "${d}/init" || return 1
+    cp -p "${OUT}/${GOLDEN_IMG}" "${d}/${GOLDEN_IMG}" || return 1
+    cp -p "${OUT}/${GOLDEN_IMG}" "${d}/${PRIMARY_IMG}" || return 1
+    cat > "${d}/FLASH_NOTES.md" << EOF || return 1
+# key_manager.sh ${TS}: signed result of ${MODE}
+
+| | |
+|---|---|
+| package | \`$(basename "$TGZ")\` (sha256 ${PKG_SHA:0:16}) |
+| state | ${WS} |
+| key set | key id ${AFTER_KEY_ID}, PPK ${PPK_AFTER:0:12} |
+| image revoke_id | ${PROD_RID} |
+
+## Files
+
+| file | signed with | encrypted with |
+|---|---|---|
+| ${GOLDEN_IMG}, ${PRIMARY_IMG} ($(sha256sum "${OUT}/${GOLDEN_IMG}" | cut -c1-16), the same image) | after PSK, revoke_id ${PROD_RID} | ${PROD_ENC} |
+
+init/ holds ${GOLDEN_IMG} (golden) and ${PROV_IMG} (primary), which burns
+\`${ARM}\`, with the notes for that burn (init/FLASH_NOTES.md).
+
+## Flash
+
+1. A card already holding this key set, its burn confirmed by a production boot:
+   primary <- ${PRIMARY_IMG}, reset and confirm it boots; then golden <- ${GOLDEN_IMG}.
+2. Any other card: init/ first, as its FLASH_NOTES.md says. It burns eFUSE.
+$([ "$INIT" -eq 1 ] && echo "
+init/${PROV_IMG} holds the red key in the clear: controlled path only, destroy it after the burn.")
+EOF
+    printf 'key_manager\nkey_manager.sh %s in %s\n' "$MODE" "$WS" > "${d}/signing/signer" || return 1
+    printf '%s\n' "$PKG_SHA" > "${d}/signing/package_sha256" || return 1
+    cp -p "${OUT}/FLASH_NOTES.md" "${d}/signing/FLASH_NOTES.${TS}.md" || return 1
+    cp -p "${OUT}/${GOLDEN_IMG}" "${OUT}/${PROV_IMG}" "${OUT}/FLASH_NOTES.md" "${d}/init/" || return 1
+    (cd "${d}/init" && sha256sum "$GOLDEN_IMG" "$PROV_IMG" FLASH_NOTES.md > SHA256SUMS) || return 1
+    sums=$(cd "$d" && find . -path ./init -prune -o -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) \
+        || return 1
+    printf '%s\n' "$sums" > "${d}/SHA256SUMS" || return 1
+    chmod -R go-rwx "$d"
+}
 if [ -n "$WS" ]; then
     ws_log "$WS" "${MODE_TAG}      PASS  $(basename "$TAR")  package=$(basename "$TGZ")  burns=${ARM}${WS_BEFORE:+  before=${WS_BEFORE}}"
     [ -z "$WS_BEFORE" ] || ws_log "$WS_BEFORE" "update      PASS  -> ${WS}  ($(basename "$TAR"))"
+    # <state>/<T>-signed/, T as the package is named (the state's own name otherwise);
+    # a result of an earlier run on this state gives way to this one
+    T=$(tgz_state "$TGZ") || T=$(ws_field "$WS" PACKAGE)
+    [ -n "$T" ] || T=$(basename "$WS")
+    SIGNED="${WS}/${T}-signed"
+    SIG_PART="${WS}/.${T}-signed.partial.$$"
+    PKG_SHA=$(sha256sum "$TGZ" | cut -d' ' -f1)
+    if ! write_signed "$SIG_PART"; then
+        shred_path "$SIG_PART"
+        die "out/ and $(basename "$TAR") are published, but ${SIGNED}/ could not be written"
+    fi
+    shred_path "$SIGNED"
+    mv -T "$SIG_PART" "$SIGNED" || die "out/ and $(basename "$TAR") are published, but ${SIGNED}/ could not be written"
+    say "  signed : ${SIGNED}/ (init/ holds the burn pair, used as is; wrap-package.sh does not read it)"
     [ -z "$WS_BEFORE" ] || say "  state  : once the burn is confirmed on the card, ${WS} is its current state; the next change takes it as before"
+    # wrap-package.sh's default --signed is <dir of the tgz>/<T>-signed/
+    HINT="next: wrap-package.sh --secured --materials ${TGZ}"
+    [ "$(dirname "$TGZ")/${T}-signed" = "$SIGNED" ] || HINT="${HINT} --signed ${SIGNED}"
+    say "$HINT"
 fi

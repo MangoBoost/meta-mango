@@ -13,6 +13,7 @@ meta-mango-xilinx/scripts/secure_boot/files/secure_boot_keys/
 meta-mango-xilinx/scripts/secure_boot/files/secure_boot_keys*/
 # key_manager.sh's lock file
 meta-mango-xilinx/scripts/secure_boot/files/.key_manager.lock
+meta-mango-xilinx/scripts/secure_boot/files/.package.lock
 # key_manager.sh workspaces: files/workspaces/<project>/<state>/ holds the key set, the Developer's
 # package, the flash tars and the work trees. Never in the repo; back keys/ up off it.
 meta-mango-xilinx/scripts/secure_boot/files/workspaces/

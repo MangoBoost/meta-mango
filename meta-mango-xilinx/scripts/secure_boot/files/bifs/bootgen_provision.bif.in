@@ -1,10 +1,10 @@
+// Copyright (c) 2026 MangoBoost, Inc.
 // BOOT_PROVISION.BIN, UNSIGNED: the eFUSE provisioning firmware, flashed to the
 // primary slot before PPK0_HASH is burned. Template for _make_zip.sh's
 // render-BIFs step -> <package>/bifs/bootgen_provision.bif.
 
-// bootgen_secured.bif.in minus apu_subsystem (boots no Linux) plus efuse_prov_ss
-// (the eFUSE app). @PL_IMAGES@ and the plm.elf -> plm-prov.elf swap come from
-// files/_pkg_xsa_bif.py - the PL blocks differ per design, so none are written here.
+// bootgen_secured.bif.in minus apu_subsystem, plus efuse_prov_ss. @PL_IMAGES@ comes
+// from files/_pkg_xsa_bif.py; both profiles use common/files/plm.elf.
 new_bif:
 {
   id_code = @ID_CODE@
@@ -23,7 +23,7 @@ new_bif:
     partition
     {
       @APP_ATTR@
-      file = mblp_prov/files/mblp-prov.elf
+      file = mblp/files/mblp.elf
     }
   }
 }

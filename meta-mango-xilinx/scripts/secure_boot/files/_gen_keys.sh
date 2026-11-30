@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 MangoBoost, Inc.
 set -uo pipefail
 
 # Key Manager step 1: red key, RSA pairs, PPK0 hash, efuse_keys.txt. No images.
@@ -17,13 +18,11 @@ BASE_DIR="${SCRIPT_DIR}/${FILES_DIR}" # files/, absolute
 # Same default files/_sign_secure_boot.sh uses - they must agree. Git-ignored, and the
 # same path the step bodies fall back to. Must survive a git clean.
 KEY_ROOT="${BASE_DIR}/secure_boot_keys"
-# empty = the blank-board default in step 3; a value here is used
-# instead, for a board that already holds some of those fuses
-EFUSE_WRITE=
 VERBOSE=0
 
 # shellcheck source=files/_steplib.sh
 . "${FILES_DIR}/_steplib.sh"
+[ -z "${SB_EFUSE_WRITE:-}" ] || sb_die "customer eFuse write overrides are no longer supported"
 
 # ============================== Steps =======================================
 # Subshells (_steplib.sh): exit and cd stay local. Report via sb_pass/bad/warn/die.
@@ -163,354 +162,39 @@ sb_step_efuse_keyfile() {
 
     OUT=${1:-${KEY_ROOT}/efuse_keys.txt}
 
-    # Which fields this burn is meant to write. Same variable and same default the rest
-    # of the flow uses, because the list has to mean one thing across it.
-    #
-    # One burn, three stages. The provisioning firmware issues three separate
-    # XNvm_EfuseWrite calls - values, then policy, then locks - and stops at the
-    # first that fails (provision_endpoint.cpp: stageValues && stagePolicy &&
-    # stageLocks). xilnvm orders the same way inside one request - keys, hashes and
-    # IVs first, XNvm_EfuseWriteSecCtrl last - so a lock can never land before its
-    # subject, and arming PPK0_WR_LK alongside PPK0_HASH in one request is safe.
-    #
-    # The default is the blank-board burn for A-HWRoT with red-key encryption: the red
-    # key, the PPK0 hash, the two IVs, and the one lock that seals the hash. The images
-    # this flow signs are encrypted with keysrc = efuse_red_key throughout, so AES_KEY
-    # belongs in the same burn - a part whose AES row is empty opens none of them.
-    #
-    # Two fuses a blank-board burn could also take are deliberately NOT in it:
-    #
-    #   DEC_ONLY   REFUSED by the checks below. It puts the part in S-HWRoT, which
-    #              decrypts only with a PUF KEK, and every BIF here is keysrc =
-    #              efuse_red_key. LP R.2 was lost this way on 2026-08-05 (ROM 0x308 on
-    #              every slot, then 0x30F).
-    #   AES_WR_LK  settable, but not armed by default: sealing the AES row gives up the
-    #              option of ever loading it with a PUF-wrapped black key, which is the
-    #              only path to S-HWRoT. Arm it with --efuse-write once a part's key burn
-    #              is confirmed and that path is not wanted.
-    DEFAULT_WRITE="AES_KEY PPK0_HASH METAHEADER_IV PLM_IV PPK0_WR_LK"
-    ARMED=${SB_EFUSE_WRITE:-}
-    [ -n "$ARMED" ] || ARMED=$DEFAULT_WRITE
-
-    # A policy fuse has no width: its slot carries the literal 1, which the firmware
-    # rechecks as a countersignature over the arm mask (key_blob.hpp refuses an armed
-    # policy slot that does not say 1 - KeyBlobStatus::PolicyValue).
-    POLICY_ON=1
-
-    # The policy fuses this flow can set a value for. Wider than the default arm list on
-    # purpose: AES_WR_LK is settable so --efuse-write can arm it on a part whose key burn
-    # is already confirmed. PPK1/PPK2 and the user keys are not settable at all - those
-    # slots stay open so the RSA key set can be rotated and a botched PPK0_HASH burn still
-    # has a recovery path.
-    SETTABLE_POLICY="AES_WR_LK PPK0_WR_LK"
-
-    # Refused, not merely unset - these two are the ones that end a board.
-    #
-    #   DEC_ONLY    S-HWRoT decryption requires a PUF KEK (AMD's Cumulative Secure Boot
-    #               Operations table). This flow is efuse_red_key throughout, so after
-    #               the burn the ROM refuses every image it can build: 0x308 per
-    #               candidate, then 0x30F when the golden fallback exhausts the range.
-    #               LP R.2 was lost this way on 2026-08-05. It needs the whole PUF/black
-    #               key design first - PUF registration, BLACK_IV, keysrc =
-    #               efuse_black_key - not a fuse to flip.
-    #   AES_CRC_LK  The AES row is write-only, so its CRC check is the only channel that
-    #               can ever say anything about the stored key. Locking it seals the
-    #               check, not the key, and gives up verification on this board and on
-    #               any RMA return.
-    REFUSED_POLICY="DEC_ONLY AES_CRC_LK"
-
-    # Membership in a space-separated list. Defined here because the checks below and
-    # the writer at the end both ask.
-    is_armed() { case " $ARMED " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-    is_settable_policy() { case " $SETTABLE_POLICY " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-    is_refused_policy() { case " $REFUSED_POLICY " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-
-    # shellcheck source=../_efuse_iv.sh
+    [ -z "${SB_EFUSE_WRITE:-}" ] || sb_die "--efuse-write is removed; init chooses its write plan internally"
     . ./_efuse_iv.sh
-
-    fail=0
-
-    [ -f "$SECRET_KEY_FILE" ] || sb_die "not found: $SECRET_KEY_FILE (step 1 should have made it)"
-    [ -f "$PPK_HASH_FILE" ] || sb_die "not found: $PPK_HASH_FILE (step 2 should have made it)"
-
-    # first hex run of the wanted length, uppercased: the key file carries a trailing
-    # ';' and bootgen's hash file a CR, so neither can be read as a whole line
-    hex() { grep -oE "[0-9a-fA-F]{$2}" "$1" | head -1 | tr 'a-f' 'A-F'; }
-
-    AES_KEY=$(hex "$SECRET_KEY_FILE" 64)
-    PPK0_HASH=$(hex "$PPK_HASH_FILE" 64)
-    METAHEADER_IV=$SB_METAHEADER_IV0
-    PLM_IV=$SB_PLM_IV0
-
-    echo "sources :"
-    printf '  %-14s %s\n' AES_KEY "$SECRET_KEY_FILE"
-    printf '  %-14s %s\n' PPK0_HASH "$PPK_HASH_FILE"
-    printf '  %-14s %s\n' METAHEADER_IV "${BASE_DIR}/_efuse_iv.sh"
-    printf '  %-14s %s\n' PLM_IV "${BASE_DIR}/_efuse_iv.sh"
-    for p in $SETTABLE_POLICY; do
-        printf '  %-14s %s\n' "$p" '1-bit policy fuse - no source to read'
-    done
-    echo
-    printf 'armed   : %s\n' "$ARMED"
-    echo
-
-    # ------------------------------------------------------------------- checks
-    # A file short one value is worse than none: it reads as a complete OTP record.
-    echo "[1] the values this flow sets"
-    check() {
-        local field=$1 value=$2 want=$3 src=$4
-        if [ -z "$value" ]; then
-            sb_bad "$field: no ${want}-hex value in $src"
-        elif [ "${#value}" -ne "$want" ]; then
-            sb_bad "$field: ${#value} hex chars in $src, expected $want"
-        elif printf '%s' "$value" | grep -qE '^0+$'; then
-            sb_bad "$field: all zeros in $src"
-        else
-            sb_pass "$field = $value"
-        fi
-    }
-    check AES_KEY "$AES_KEY" 64 "$SECRET_KEY_FILE"
-    check PPK0_HASH "$PPK0_HASH" 64 "$PPK_HASH_FILE"
-    check METAHEADER_IV "$METAHEADER_IV" 24 _efuse_iv.sh
-    check PLM_IV "$PLM_IV" 24 _efuse_iv.sh
-
-    # Nothing to read for these - the whole value is the 1 the format demands. Checked
-    # once, then listed per fuse, because this is the list an operator reads before an
-    # irreversible burn.
-    if [ "$POLICY_ON" != 1 ]; then
-        sb_bad "a policy slot must say 1, not '$POLICY_ON' - the firmware refuses the blob"
-    else
-        for p in $SETTABLE_POLICY; do sb_pass "$p = $POLICY_ON (policy bit)"; done
+    AES_KEY=$(tr -d '[:space:];' < "$SECRET_KEY_FILE")
+    PPK0_HASH=$(tr -d '[:space:]' < "$PPK_HASH_FILE")
+    [[ "$AES_KEY" =~ ^[0-9A-Fa-f]{64}$ ]] || sb_die "invalid AES key file"
+    [[ "$PPK0_HASH" =~ ^[0-9A-Fa-f]{64}$ ]] || sb_die "invalid PPK hash file"
+    if [ -f "$OUT" ]; then
+        python3 - "$OUT" "$SECRET_KEY_FILE" "$PPK_HASH_FILE" "$SB_METAHEADER_IV0" "$SB_PLM_IV0" <<'CHECK'
+import sys
+from _key_manager_lib import KeyFile, read_hex, die
+kf = KeyFile(sys.argv[1])
+expected = dict(AES_KEY=read_hex(sys.argv[2], 64), PPK0_HASH=read_hex(sys.argv[3], 64),
+                METAHEADER_IV=sys.argv[4], PLM_IV=sys.argv[5])
+if any(kf.value(name) != value for name, value in expected.items()):
+    die('existing eFuse data differs; preserve it and use a new output directory')
+CHECK
+        [ "$?" -eq 0 ] || exit 1
+        echo "keep : $OUT"
+        return
     fi
-
-    # IV reuse under one key loses AES-GCM's integrity guarantee. files/_sign_secure_boot.sh
-    # checks the same thing on the image side; this catches it before anything is built.
-    if [ -n "$METAHEADER_IV" ] && [ "$METAHEADER_IV" = "$PLM_IV" ]; then
-        sb_bad "METAHEADER_IV and PLM_IV are identical - IV reuse under the same key"
-    fi
-    echo
-
-    # ------------------------------------------------------------- armed vs values
-    # The injector refuses this too; catching it here beats hearing it after handover.
-    echo "[2] every armed field has a value"
-    value_of() {
-        case "$1" in
-            AES_KEY) printf '%s' "$AES_KEY" ;;
-            PPK0_HASH) printf '%s' "$PPK0_HASH" ;;
-            METAHEADER_IV) printf '%s' "$METAHEADER_IV" ;;
-            PLM_IV) printf '%s' "$PLM_IV" ;;
-            *)
-                # a policy fuse this flow can set carries the literal 1; anything
-                # else - PPK1/2 and user-key locks included - has no value here
-                if is_settable_policy "$1"; then printf '%s' "$POLICY_ON"; else printf -- '-'; fi
-                ;;
-        esac
-    }
-    for f in $ARMED; do
-        # [3] owns the refused ones, with the reason. Reporting "no value for it" here
-        # would send the reader looking for a source file for a fuse that must not be
-        # armed at all.
-        if is_refused_policy "$f"; then
-            continue
-        elif [ "$(value_of "$f")" = '-' ]; then
-            sb_bad "$f is armed and this flow sets no value for it"
-            printf '         settable: AES_KEY PPK0_HASH METAHEADER_IV PLM_IV %s\n' "$SETTABLE_POLICY"
-        else
-            sb_pass "$f is armed and carries a value"
-        fi
-    done
-    echo
-
-    # ------------------------------------------------------ policy this flow refuses
-    # Separate from [2] because the reason is a decision, not a missing value: the
-    # message has to say why rather than send the operator looking for a source file.
-    echo "[3] policy this flow refuses to arm"
-    for f in $REFUSED_POLICY; do
-        if ! is_armed "$f"; then
-            sb_pass "$f is not armed"
-            continue
-        fi
-        sb_bad "$f is armed - this flow refuses it"
-        case "$f" in
-            DEC_ONLY)
-                printf '         DEC_ONLY puts the part in S-HWRoT, which decrypts ONLY with a PUF\n'
-                printf '         KEK (efuse_black_key). Every BIF in this flow says keysrc =\n'
-                printf '         efuse_red_key, so the ROM would refuse every image it builds\n'
-                printf '         (0x308) and the golden fallback would then exhaust the address\n'
-                printf '         range (0x30F). Nothing boots, and eFUSE is one-time: LP R.2 was\n'
-                printf '         lost this way on 2026-08-05.\n'
-                printf '         Encrypted boot IS used here - it is just not mandated by the ROM.\n'
-                printf '         Arming it needs the PUF/black-key design first: PUF registration,\n'
-                printf '         BLACK_IV, and keysrc = efuse_black_key through every BIF.\n'
-                ;;
-            AES_CRC_LK)
-                printf '         The AES key is write-only in silicon, so its CRC check is the only\n'
-                printf '         way to verify the burn landed. Locking it removes the per-board QC\n'
-                printf '         signal and seals the check, not the key.\n'
-                ;;
-        esac
-    done
-    echo
-
-    # A lock over an empty slot seals it, and the field can then never be written.
-    #
-    # A warning and not a failure, because this script cannot see the board: arming
-    # only the locks is exactly right for a follow-up burn on a part whose values are
-    # already in. The firmware is the one that can tell, and it refuses the real
-    # mistake - "the field this locks is neither armed here nor already burned"
-    # (provision_endpoint.cpp whyNot). This only says which case the operator is in.
-    echo "[4] every armed lock has a subject"
-    lock_subject() {
-        case "$1" in
-            AES_WR_LK) printf 'AES_KEY' ;;
-            PPK0_WR_LK) printf 'PPK0_HASH' ;;
-            PPK1_WR_LK) printf 'PPK1_HASH' ;;
-            PPK2_WR_LK) printf 'PPK2_HASH' ;;
-            USER_KEY0_WR_LK) printf 'USER_KEY0' ;;
-            USER_KEY1_WR_LK) printf 'USER_KEY1' ;;
-            *) printf -- '-' ;;
-        esac
-    }
-    for f in $ARMED; do
-        subject=$(lock_subject "$f")
-        [ "$subject" = '-' ] && continue
-        if is_armed "$subject"; then
-            sb_pass "$f locks $subject, which this burn writes"
-        else
-            sb_warn "$f is armed but $subject is not - only correct if $subject"
-            printf '         is ALREADY burned on the target board. Confirm it with a read-back\n'
-            printf '         first: on a part where it is not, the firmware refuses the lock, and\n'
-            printf '         a lock that lands over an empty slot is a board to scrap.\n'
-        fi
-    done
-    echo
-
-    if [ "$fail" -ne 0 ]; then
-        echo "RESULT: FAIL - $OUT not written."
-        exit 1
-    fi
-
-    # ------------------------------------------------------------------- write
-    # Field order below IS burn order - values, policy, locks - the same order
-    # fw_meta.py's EFUSE_FIELDS and key_blob.hpp's field bits use, and the order the
-    # firmware's three write stages run in. Armed noted with a semicolon.
-    # "not armed" spelled out rather than left as the absence of "armed": a policy slot
-    # that carries 1 without being armed is the one line in this file a reader can take
-    # for a burn that is about to happen.
-    note() {
-        if is_armed "$1"; then
-            printf '   # armed; %s' "$2"
-        else printf '   # not armed; %s' "$2"; fi
-    }
-
     TMP=$(mktemp) || sb_die "cannot create a temp file"
     trap 'rm -f "$TMP"' EXIT
-
     {
-        printf '# eFUSE values for this key set. GENERATED - do not edit by hand.\n'
-        printf '%-9s = %s\n' FORMAT "$FORMAT"
-        printf '%-9s = %s\n' GENERATED "$(date '+%Y-%m-%dT%H:%M:%S%:z')"
-        printf '%-9s = %s\n' PROJECT "$(readlink -f "$KEY_ROOT")"
-        printf '%-9s = %s\n' ARMED "$ARMED"
-        printf '#\n'
-        printf '# ARMED is what this burn writes. Every other field is listed so the file is\n'
-        printf '# a complete record of the fuse set, and carries "-" - this format'"'"'s spelling\n'
-        printf '# for "no value". Arming a "-" field is refused. A field that carries a value\n'
-        printf '# without an "armed" note is not written by this burn.\n'
-        printf '#\n'
-        printf '# PPK0_HASH is not a stored key: it is derived from the PSK, and burning a\n'
-        printf '# wrong one locks the board out for good.\n'
-        printf '#\n'
-        printf '# The order below is the burn order. The firmware writes it in three stages -\n'
-        printf '# values, then policy, then locks - stopping at the first that fails, so a\n'
-        printf '# lock can never land before the field it seals.\n'
-        printf '#\n'
-        printf '# A policy fuse has no width: its slot carries 1, which the firmware rechecks\n'
-        printf '# against the arm mask. Two of them are REFUSED here, not merely unset:\n'
-        printf '# DEC_ONLY, because S-HWRoT decrypts only with a PUF KEK while every BIF in\n'
-        printf '# this flow is keysrc = efuse_red_key (LP R.2 was lost to it on 2026-08-05);\n'
-        printf '# and AES_CRC_LK, because the AES row is write-only and its CRC check is the\n'
-        printf '# only proof a burn landed. PPK0_WR_LK is the one lock armed by default.\n'
-        printf '# AES_WR_LK carries a value but is left unarmed - sealing the AES row gives up\n'
-        printf '# ever loading it with a PUF-wrapped black key. The PPK1/PPK2 and user-key\n'
-        printf '# locks stay "-" so those slots remain available for later key rotation.\n'
-        printf '#\n'
-        printf '# WARNING: AES_KEY is the production red key, in the clear. This file is key\n'
-        printf '# material - keep it in the key tree and back it up with the rest of it. Drop it\n'
-        printf '# from the arm list only for a part that already holds this exact key: the\n'
-        printf '# signed images are encrypted with keysrc = efuse_red_key and open with nothing\n'
-        printf '# else.\n'
-        printf '#\n'
-        printf '# Injected by files/_sign_secure_boot.sh, which runs the package'"'"'s\n'
-        printf '# common/fw-tool.py against mblp_prov/files/mblp-prov.elf.\n'
-
-        printf '# --- key material (write-only in silicon; a read sees only the lock bits) ---\n'
-        printf '%-17s = %s%s\n' AES_KEY "$AES_KEY" "$(note AES_KEY "$SECRET_KEY_FILE")"
-        printf '%-17s = -\n' USER_KEY0
-        printf '%-17s = -\n' USER_KEY1
-
-        printf '# --- public key hashes (readable back) ---\n'
-        printf '%-17s = %s%s\n' PPK0_HASH "$PPK0_HASH" "$(note PPK0_HASH "$PPK_HASH_FILE")"
-        printf '%-17s = -\n' PPK1_HASH
-        printf '%-17s = -\n' PPK2_HASH
-
-        printf '# --- IVs (readable back; pinned by this flow, not chosen by bootgen) ---\n'
-        printf '%-17s = %s%s\n' METAHEADER_IV "$METAHEADER_IV" "$(note METAHEADER_IV _efuse_iv.sh)"
-        printf '%-17s = -\n' BLACK_IV
-        printf '%-17s = %s%s\n' PLM_IV "$PLM_IV" "$(note PLM_IV _efuse_iv.sh)"
-        printf '%-17s = -\n' DATA_PARTITION_IV
-
-        printf '# --- revocation (readable back) ---\n'
-        for i in 0 1 2 3 4 5 6 7; do printf '%-17s = -\n' "REVOKE_ID_${i}"; done
-
-        # Spelled out rather than looped over one list, because the same eight names
-        # split three ways here and a reader has to be able to see which is which.
-        policy_why() {
-            case "$1" in
-                AES_WR_LK) printf 'no further AES key write' ;;
-                PPK0_WR_LK) printf 'no further PPK0 hash write' ;;
-                *) printf 'policy bit' ;;
-            esac
-        }
-        # A refused fuse says so on its own line. "-" alone cannot tell "this flow does
-        # not fill that slot" from "arming this ends the board", and this file is the
-        # record an operator reads before an irreversible write.
-        refused_why() {
-            case "$1" in
-                DEC_ONLY) printf 'S-HWRoT decrypts only with a PUF KEK; this flow is efuse_red_key' ;;
-                AES_CRC_LK) printf 'the CRC check is the only proof the AES key burn landed' ;;
-                *) printf 'this flow refuses it' ;;
-            esac
-        }
-        policy_line() {
-            if is_settable_policy "$1"; then
-                printf '%-17s = %s%s\n' "$1" "$POLICY_ON" "$(note "$1" "$(policy_why "$1")")"
-            elif is_refused_policy "$1"; then
-                printf '%-17s = -   # REFUSED; %s\n' "$1" "$(refused_why "$1")"
-            else
-                printf '%-17s = -\n' "$1"
-            fi
-        }
-        printf '# --- policy, burned after the values it depends on ---\n'
-        policy_line DEC_ONLY
-
-        printf '# --- locks, burned last. only an "armed" line is burned ---\n'
-        for p in AES_WR_LK AES_CRC_LK USER_KEY0_WR_LK USER_KEY1_WR_LK \
-            PPK0_WR_LK PPK1_WR_LK PPK2_WR_LK; do
-            policy_line "$p"
-        done
+        printf 'FORMAT = %s\n' "$FORMAT"
+        printf 'AES_KEY = %s\n' "$AES_KEY"
+        printf 'PPK0_HASH = %s\n' "$PPK0_HASH"
+        printf 'PPK1_HASH = -\nPPK2_HASH = -\n'
+        printf 'METAHEADER_IV = %s\nPLM_IV = %s\n' "$SB_METAHEADER_IV0" "$SB_PLM_IV0"
+        for i in 0 1 2 3 4 5 6 7; do printf 'REVOKE_ID_%s = -\n' "$i"; done
     } > "$TMP"
-
-    mkdir -p "$(dirname "$OUT")" || sb_die "cannot create $(dirname "$OUT")"
-    # 600 as the content lands, not after: the red key must not sit in a world-readable
-    # file even for the moment between write and chmod.
+    mkdir -p "$(dirname "$OUT")" || sb_die "cannot create output parent"
     install -m 600 "$TMP" "$OUT" || sb_die "cannot write $OUT"
-
     echo "new  : $OUT"
-    printf '  armed  : %s\n' "$ARMED"
-    echo
-    echo "RESULT: PASS - the key file describes this key set."
-    sb_warn "it holds the red key in the clear; do not copy it out of the key tree"
 }
 
 usage() {
@@ -534,35 +218,11 @@ Options:
   --keys <dir>   where the key tree lives (default: $KEY_ROOT).
                  Give an absolute path outside this repo when signing from a
                  package: the package is replaced every build, the keys are not.
-  --efuse-write "PPK0_HASH ..."
-                 which fields efuse_keys.txt arms. Defaults to the blank-board
-                 list:
-                   AES_KEY PPK0_HASH METAHEADER_IV PLM_IV   the values
-                   PPK0_WR_LK                               seal the PPK0 hash
-                 Pass a shorter list for a board that already holds some of
-                 those - arming a fuse that is already burned makes the write
-                 fail whole, and nothing else gets burned either. Dropping
-                 AES_KEY is only correct on a part that already holds it: the
-                 signed images are encrypted with keysrc = efuse_red_key and
-                 open with nothing else.
-                 Two fuses a blank-board burn could also take are NOT in the
-                 default:
-                   AES_WR_LK  settable; sealing the AES row gives up ever
-                              loading it with a PUF-wrapped black key. Add it
-                              once a part's key burn is confirmed.
-                   DEC_ONLY   REFUSED. S-HWRoT decrypts only with a PUF KEK and
-                              every BIF here is efuse_red_key - it bricks the
-                              part (0x308, then 0x30F). LP R.2, 2026-08-05.
-                 AES_CRC_LK is refused too: it is the only proof an AES key burn
-                 landed. PPK1/PPK2 and the user-key locks are left writable for
-                 later key rotation, and a lock over a slot this flow does not
-                 fill is refused rather than sealing it empty.
   -v, --verbose  stream each step's output instead of only PASS/FAIL
   -h, --help     this text
 
 Keys are never overwritten: a file that exists is reported as 'keep :'. The PPK0
-hash and the key file ARE rewritten every run - both are derived, and a stale
-copy of an OTP value is the worst failure this flow has.
+hash is derived each run; an existing eFuse file is validated and preserved.
 
 This is the whole of what the Key Manager does before signing; step 2 of the flow
 builds the images.
@@ -582,7 +242,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --efuse-write)
-            EFUSE_WRITE=${2:?--efuse-write needs a value}
+            sb_die "--efuse-write is removed; init chooses its write plan internally"
             shift 2
             ;;
         -v | --verbose)
@@ -666,7 +326,6 @@ STEPS=(
 # Through the environment rather than as arguments: both values can hold spaces or
 # path separators, and _steplib.sh word-splits step arguments.
 export SB_KEY_ROOT="$KEY_ROOT"
-export SB_EFUSE_WRITE="$EFUSE_WRITE"
 
 RUN_ID=$(date '+%Y%m%d-%H%M%S')
 LOG_DIR="${LOG_ROOT}/${RUN_ID}-keys"
