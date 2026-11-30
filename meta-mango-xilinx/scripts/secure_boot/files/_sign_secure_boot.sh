@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 MangoBoost, Inc.
 set -uo pipefail
 
 # Key Manager step 2, from the Developer's package: unpack+verify, sign, inject the
@@ -6,6 +7,7 @@ set -uo pipefail
 
 # Lives in files/ (internal: key_manager.sh runs it); every path below is relative
 # to scripts/secure_boot/, one level up, exactly as before the move.
+CALLER_DIR=$PWD
 SCRIPT_DIR=$(dirname "$(dirname "$(readlink -f "$0")")")
 cd "$SCRIPT_DIR" || exit 1
 
@@ -23,6 +25,7 @@ TGZ=
 PKG="${PROJ}/sign"
 KEYS="${BASE_DIR}/secure_boot_keys"
 BIF=bifs/bootgen_secured.bif
+FIELD_POLICY=
 OUT=
 # The handover archive for the flashing operator, in the project root beside the
 # package it came from. Derived from that package's name so board and date carry.
@@ -65,6 +68,8 @@ sb_step_unpack() {
     echo "sha256  : $(sha256sum "$ARCHIVE" | cut -d' ' -f1)"
     echo "dest    : $DEST"
     echo
+
+    python3 "${BASE_DIR}/_material.py" "$ARCHIVE" || sb_die "invalid signing materials"
 
     # ------------------------------------------------------------------- keys link
     # Saved before the wipe, restored after - re-linking by hand is what gets forgotten.
@@ -337,6 +342,10 @@ sb_step_bootgen() {
     # a different board is not signed as this one.
     DEV=${SB_BOOTGEN_DEV:-xcvp1202}
 
+    if [ -n "$FIELD_POLICY" ]; then
+        BIF=$(python3 "$BASE_DIR/_field_policy.py" "$PWD" "$BIF" "$FIELD_POLICY") || exit 1
+    fi
+
     KEY_ROOT=keys
     # bootgen writes the per-partition .nky files here (aeskeyfile paths in the BIF)
     KEY_DIR=${KEY_ROOT}/AES
@@ -364,23 +373,34 @@ sb_step_bootgen() {
     rm -f "$KEY_DIR"/*.nky ./*.nky
 
     # 1st run: generate .nky key files (image here is encrypted with random keys)
-    bootgen -arch versal -image "./$BIF" -log debug -w -o "$OUT" -p "$DEV"
+    bootgen -arch versal -image "./$BIF" -w -o "$OUT" -p "$DEV" || exit 1
 
     # replace every Key 0 with the secret key, in keys/AES/ and in the stray
     # ./pmc_data.nky described above
-    sed -i -E "s/^(Key 0[[:space:]]+)[0-9a-fA-F]+;/\1${SECRET_KEY};/" "$KEY_DIR"/*.nky ./*.nky
+    shopt -s nullglob
+    NKY_FILES=("$KEY_DIR"/*.nky ./*.nky)
+    [ "${#NKY_FILES[@]}" -gt 0 ] || exit 1
+    sed -i -E "s/^(Key 0[[:space:]]+)[0-9a-fA-F]+;/\1${SECRET_KEY};/" "${NKY_FILES[@]}" || exit 1
 
-    # Pin IV 0 of the metaheader and PLM keys; the rest stay random. From
-    # files/_efuse_iv.sh via BASE_DIR - in package mode the CWD is the package root.
+    # Legacy pins eFuse IVs; field PLM IV comes from the key set's eFuse settings.
     # shellcheck source=../_efuse_iv.sh
     . "${BASE_DIR}/_efuse_iv.sh"
     METAHEADER_IV0=$SB_METAHEADER_IV0
     PLM_IV0=$SB_PLM_IV0
-    sed -i -E "s/^(IV 0[[:space:]]+)[0-9a-fA-F]+;/\1${METAHEADER_IV0};/" "$KEY_DIR"/mango_metaheader.nky
-    sed -i -E "s/^(IV 0[[:space:]]+)[0-9a-fA-F]+;/\1${PLM_IV0};/" "$KEY_DIR"/mango_plm.nky
+    if [ -z "$FIELD_POLICY" ] && [ "${SB_FIELD_PRODUCT:-0}" != 1 ]; then
+        sed -i -E "s/^(IV 0[[:space:]]+)[0-9a-fA-F]+;/\1${METAHEADER_IV0};/" "$KEY_DIR"/mango_metaheader.nky
+    fi
+    if [ "${SB_FIELD_PRODUCT:-0}" = 1 ]; then
+        PLM_IV0=$(sed -n -E 's/^PLM_IV[[:space:]]*=[[:space:]]*([0-9A-Fa-f]{24})([[:space:]]|$).*/\1/p' \
+            "$KEY_ROOT/efuse_keys.txt" | head -1)
+        [[ "$PLM_IV0" =~ ^[0-9a-fA-F]{24}$ ]] || exit 1
+    fi
+    if [ -n "$PLM_IV0" ]; then
+        sed -i -E "s/^(IV 0[[:space:]]+)[0-9a-fA-F]+;/\1${PLM_IV0};/" "$KEY_DIR"/mango_plm.nky || exit 1
+    fi
 
     # 2nd run: rebuild the image so it is actually encrypted with the replaced Key 0 / IV 0
-    bootgen -arch versal -image "./$BIF" -log debug -w -o "$OUT" -p "$DEV"
+    bootgen -arch versal -image "./$BIF" -w -o "$OUT" -p "$DEV" || exit 1
 }
 
 # ------------------------------------------------------------- 4. inject keys
@@ -461,7 +481,7 @@ sb_step_inject() {
     # ------------------------------------------------------------------ prior state
     # Before the write, so a re-injection says so rather than being discovered after.
     BEFORE=$(python3 "$FW_TOOL" "$ELF" get efuse_keys 2>&1)
-    if printf '%s\n' "$BEFORE" | grep -q 'no keys injected'; then
+    if grep -q 'no keys injected' <<< "$BEFORE"; then
         echo "before  : not injected (the linked 0xff placeholder)"
     else
         echo "before  : already injected - this run replaces it"
@@ -498,7 +518,9 @@ sb_step_inject() {
     # Sorted, so the comparison is of sets and not of the order somebody typed.
     norm() { printf '%s' "$1" | tr ',' ' ' | tr -s '[:space:]' '\n' | sed '/^$/d' | sort | tr '\n' ' '; }
 
-    WANT_SET=$(norm "$WANT")
+    EXPECTED_ARM=$(python3 "${BASE_DIR}/_key_manager_lib.py" expected-arm --fwtool "$FW_TOOL" --arm "$WANT") ||
+        sb_die "cannot derive the firmware's automatic lock plan"
+    WANT_SET=$(norm "$EXPECTED_ARM")
     ARMED_SET=$(norm "$(field armed)")
     LOADED_SET=$(norm "$(field loaded)")
 
@@ -915,15 +937,15 @@ Runs, in order:
                               BOOT_PROVISION.BIN instead of it with --pure)
 
 Options:
-  --tgz <path>     the Developer's package. Default: the one
-                   *-secured-img.tgz in $PROJ
+  --material <path>  signing inputs (--tgz is a legacy alias). Default: the one
+                   *-signing-materials.tgz in $PROJ
   --package <dir>  where to unpack it (default: $PKG). Wiped on every run
   --keys <dir>     key tree from ./key_manager.sh --gen-keys (default: $KEYS)
   --bif <path>     product BIF, relative to the package root
                    (default: $BIF)
   --out <path>     product image (default: <package>/BOOT_SECURED.BIN)
   --flash-tgz <p>  handover archive for the flashing operator
-                   (default: <proj>/<date>_<machine>-secured-boot.tgz)
+                   (default: <proj>/secured-boot.tgz)
   --first-burn     also pack BOOT_PROVISION.BIN into the flash tgz, for the
                    first burn when the flashing operator burns the eFUSEs too.
                    With AES_KEY armed the tgz then carries the red key
@@ -956,13 +978,22 @@ Environment:
 EOF
 }
 
+# Internal generation entry: product step only, no JTAG, injection or burn path.
+if [ "${1:-}" = --field-product ]; then
+    [ "$#" -eq 4 ] || exit 2
+    export SB_WORK_DIR="$2" SB_FIELD_PRODUCT=1 SB_BOOTGEN_DEV=xcvp1202
+    sb_step_bootgen "$3" "$4"
+    exit "$?"
+fi
+
 # VERBOSE below is consumed by files/_steplib.sh, which shellcheck cannot see
 # from here because the source happens above this loop.
 # shellcheck disable=SC2034
 while [ $# -gt 0 ]; do
     case "$1" in
-        --tgz)
-            TGZ=${2:?--tgz needs a path}
+        --material | --tgz)
+            TGZ=${2:?--material needs a path}
+            [[ "$TGZ" = /* ]] || TGZ="$CALLER_DIR/$TGZ"
             shift 2
             ;;
         --package)
@@ -971,6 +1002,11 @@ while [ $# -gt 0 ]; do
             ;;
         --keys)
             KEYS=${2:?--keys needs a path}
+            shift 2
+            ;;
+        --field-policy)
+            FIELD_POLICY=${2:?--field-policy needs a generated record}
+            [[ "$FIELD_POLICY" = /* ]] || FIELD_POLICY="$CALLER_DIR/$FIELD_POLICY"
             shift 2
             ;;
         --bif)
@@ -1050,18 +1086,18 @@ elif [ -n "$TGZ" ]; then
         sb_pf_ok "package: $TGZ"
     else sb_pf_bad "not found: $TGZ"; fi
 else
-    mapfile -t FOUND < <(find "$PROJ" -maxdepth 1 -name '*-secured-img.tgz' | sort)
+    mapfile -t FOUND < <(find "$PROJ" -maxdepth 1 -name '*-signing-materials.tgz' | sort)
     case "${#FOUND[@]}" in
         1)
             TGZ=${FOUND[0]}
             sb_pf_ok "package: $TGZ"
             ;;
         0)
-            sb_pf_bad "no *-secured-img.tgz in $PROJ"
-            sb_pf_hint "put the Developer's package there, or pass --tgz <path>"
+            sb_pf_bad "no *-signing-materials.tgz in $PROJ"
+            sb_pf_hint "put the Developer's package there, or pass --material <path>"
             ;;
         *)
-            sb_pf_bad "${#FOUND[@]} packages in $PROJ - name the one to sign with --tgz"
+            sb_pf_bad "${#FOUND[@]} packages in $PROJ - name the one to sign with --material"
             for f in "${FOUND[@]}"; do sb_pf_hint "$(basename "$f")"; done
             ;;
     esac
@@ -1124,11 +1160,11 @@ sb_pf_done
 KEYS=$(readlink -f "$KEYS")
 PKG_ABS=$(readlink -f "$PKG" 2> /dev/null || echo "$PKG")
 : "${OUT:=${PKG_ABS}/BOOT_SECURED.BIN}"
-# <date>_<machine>-secured-img.tgz in -> <date>_<machine>-secured-boot.tgz out, so
+# <date>_<machine>-signing-materials.tgz in -> <date>_<machine>-secured-boot.tgz out, so
 # the two halves of the handover read as a pair.
 if [ -z "$FLASH_TGZ" ]; then
     if [ -n "$TGZ" ]; then
-        FLASH_TGZ="${PROJ}/$(basename "$TGZ" | sed 's/-secured-img\.tgz$/-secured-boot.tgz/')"
+        FLASH_TGZ="${PROJ}/$(basename "$TGZ" | sed 's/-signing-materials\.tgz$/-secured-boot.tgz/')"
     else
         FLASH_TGZ="${PROJ}/secured-boot.tgz"
     fi

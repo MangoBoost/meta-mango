@@ -1,0 +1,595 @@
+From: hyunjun.kim <hyunjun.kim@mangoboost.io>
+Subject: [PATCH] versal_plm: unified RSA/AES partition preflight, module 0x81
+
+Separate field and proposed-PPK verification APIs. Assemble each request in TMR.
+Expose caller-owned RSA-PSS workspaces; preserve the vendor boot wrapper
+and authenticated JTAG. The verifier does not allocate PMC scratch. The shared PLM recipe applies
+the user-module header fix before this patch.
+
+Upstream-Status: Inappropriate [MangoBoost partition verifier]
+Signed-off-by: hyunjun.kim <hyunjun.kim@mangoboost.io>
+
+--- a/lib/sw_apps/versal_plm/src/versal/xplm_hooks.c
++++ b/lib/sw_apps/versal_plm/src/versal/xplm_hooks.c
+@@ -48,6 +48,7 @@
+ #include "xpm_device.h"
+ #include "xpm_nodeid.h"
+ #include "xplmi_plat.h"
++#include "xplm_verify.h"
+ 
+ /************************** Constant Definitions *****************************/
+ 
+@@ -129,6 +130,7 @@
+ 
+ 	/* Call XilPM hook */
+ 	Status = XPm_HookAfterBootPdi();
++	(void)XPlm_VerifyInit();
+ 
+ 	return Status;
+ }
+--- /dev/null
++++ b/lib/sw_apps/versal_plm/src/versal/xplm_verify.c
+@@ -0,0 +1,470 @@
++/******************************************************************************
++ * Copyright (c) 2026 MangoBoost, Inc. All rights reserved.
++ * SPDX-License-Identifier: MIT
++ * One selected partition's RSA and AES preflight. TMR workspace only.
++ ******************************************************************************/
++#include "xplmi.h"
++#include "xplmi_cmd.h"
++#include "xplmi_modules.h"
++#include "xplmi_ipi.h"
++#include "xplmi_util.h"
++#include "xil_sutil.h"
++#include "xsecure_aes.h"
++#include "xsecure_init.h"
++#include "xsecure_kat.h"
++#include "xsecure_resourcehandling.h"
++#include "xloader_auth_enc.h"
++#include "xloader_secure.h"
++#include "plm_ipi_config.h"
++#include "plm_verify_wire.h"
++#include "xplm_verify.h"
++
++#if MANGO_FIELD_NVM_USE_IPI5 != 0
++#error "PartitionVerify requires IPI4 / agent 6"
++#endif
++#if XPAR_MAX_USER_MODULES < MANGO_PLMV_USER_MODULES_MIN
++#error "PartitionVerify requires two user module slots"
++#endif
++#if defined(PLM_SECURE_EXCLUDE) || defined(PLM_RSA_EXCLUDE)
++#error "PartitionVerify requires AES and RSA"
++#endif
++#if defined(VERSAL_NET) || defined(VERSAL_2VE_2VM) || defined(VERSAL_2VP_P)
++#error "PartitionVerify compact certificate contract targets original Versal only"
++#endif
++#define XPLM_VERIFY_REQUESTER ((u32)1U << MANGO_FIELD_NVM_AGENT_ID)
++#define XPLM_VERIFY_ACCESS (XPLMI_FULL_IPI_ACCESS << (2U * MANGO_FIELD_NVM_AGENT_ID))
++#define XPLM_VERIFY_AUTH_HEADER 0x115U
++
++static int XPlm_VerifyFeatures(XPlmi_Cmd *Cmd);
++static int XPlm_VerifyPartition(XPlmi_Cmd *Cmd);
++static int XPlm_VerifyInitial(XPlmi_Cmd *Cmd);
++/* Kept in the loaded PLM: packaging checks the bootloader named by the BIF. */
++static const volatile struct mango_plmv_init_capability XPlm_InitCapability = {
++    MANGO_PLMV_INIT_RECORD_MAGIC, MANGO_PLMV_INIT_RECORD_VERSION, MANGO_PLMV_API_INIT_VERIFY
++};
++static u32 XPlm_VerifyGeneration;
++static struct {
++    struct mango_plmv_init_request Request;
++    u32 Api;
++    u32 Transaction;
++    u32 Received;
++    u32 LastSeq;
++} XPlm_VerifyAssembly __attribute__((aligned(64U)));
++/* These are the same two buffers used by vendor RSA-PSS, placed in TMR. */
++static u8 XPlm_VerifyRsaEm[512U] __attribute__((aligned(32U)));
++static u8 XPlm_VerifyRsaDb[480U] __attribute__((aligned(32U)));
++static const XPlmi_ModuleCmd XPlm_VerifyCmds[MANGO_PLMV_API_MAX] = {
++    XPLMI_MODULE_COMMAND(XPlm_VerifyFeatures),
++    XPLMI_MODULE_COMMAND(XPlm_VerifyPartition),
++    XPLMI_MODULE_COMMAND(XPlm_VerifyInitial),
++};
++static XPlmi_AccessPerm_t XPlm_VerifyAccessPerms[MANGO_PLMV_API_MAX] = {
++    XPLM_VERIFY_ACCESS, XPLM_VERIFY_ACCESS, XPLM_VERIFY_ACCESS,
++};
++static XPlmi_Module XPlm_VerifyModule = {
++    MANGO_PLMV_MODULE_ID, XPlm_VerifyCmds, MANGO_PLMV_API_MAX,
++    NULL, XPlm_VerifyAccessPerms,
++};
++
++static int XPlm_VerifyReply(XPlmi_Cmd *Cmd, u32 Status)
++{
++    Cmd->Response[MANGO_PLMV_IPI_R_STATUS] = Status;
++    if (Cmd->IpiMask == 0U) {
++        return (int)Status;
++    }
++    XPlmi_SendResponseandAck(Cmd->IpiMask, Cmd->Response);
++    Cmd->AckInPLM = (u8)FALSE;
++    return XST_SUCCESS;
++}
++
++static void XPlm_VerifyResponseInit(XPlmi_Cmd *Cmd)
++{
++    u32 I;
++    for (I = 0U; I < XPLMI_CMD_RESP_SIZE; ++I) {
++        Cmd->Response[I] = 0U;
++    }
++    Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_Internal;
++    Cmd->Response[MANGO_PLMV_IPI_R_PLM_GEN] = XPlm_VerifyGeneration;
++}
++
++static int XPlm_VerifyFeatures(XPlmi_Cmd *Cmd)
++{
++    XPlm_VerifyResponseInit(Cmd);
++    if (Cmd->IpiMask != XPLM_VERIFY_REQUESTER) {
++        return XPlm_VerifyReply(Cmd, MANGO_PLMV_IPI_E_REQUESTER);
++    }
++    if ((Cmd->Len != 1U) || (Cmd->Payload == NULL) ||
++        (Cmd->Payload[0] >= MANGO_PLMV_API_MAX)) {
++        return XPlm_VerifyReply(Cmd, MANGO_PLMV_IPI_E_ARGS);
++    }
++    Cmd->Response[1] = MANGO_PLMV_CAP_PARTITION_VERIFY | MANGO_PLMV_CAP_AUTH_ONLY;
++    if (XPlm_InitCapability.api == MANGO_PLMV_API_INIT_VERIFY) {
++        Cmd->Response[1] |= MANGO_PLMV_CAP_INIT_VERIFY;
++    }
++    return XPlm_VerifyReply(Cmd, MANGO_PLMV_IPI_OK);
++}
++
++/* Run a vendor KAT once; a failure clears its pass bit and returns the status. */
++#define XPLM_VERIFY_KAT(Mask, Call) do { \
++    if ((XPlmi_GetKatStatus() & (Mask)) == 0U) { \
++        int KatStatus = (Call); \
++        if (KatStatus != XST_SUCCESS) { \
++            XPlmi_ClearKatMask(Mask); \
++            return KatStatus; \
++        } \
++        XPlmi_SetKatMask(Mask); \
++    } \
++} while (0)
++
++static int XPlm_VerifyKat(XSecure_Aes *Aes, XSecure_Sha *Sha, u32 Flags)
++{
++    /* Error-returning KAT APIs do not invoke the boot loader lockdown path. */
++    XPLM_VERIFY_KAT(XPLMI_SECURE_SHA3_KAT_MASK, XSecure_Sha3Kat(Sha));
++    XPLM_VERIFY_KAT(XPLMI_SECURE_RSA_KAT_MASK, XSecure_RsaPublicEncryptKat());
++    if (Aes == NULL) {
++        return XST_SUCCESS;
++    }
++    XPLM_VERIFY_KAT(XPLMI_SECURE_AES_DEC_KAT_MASK, XSecure_AesDecryptKat(Aes));
++    if ((Flags & MANGO_PLMV_FLAG_DPA_CM) != 0U) {
++        XPLM_VERIFY_KAT(XPLMI_SECURE_AES_CMKAT_MASK, XSecure_AesDecryptCmKat(Aes));
++    }
++    return XST_SUCCESS;
++}
++
++static int XPlm_VerifyHash(XSecure_Sha *Sha, const void *First, u32 FirstBytes,
++    const void *Last, u32 LastBytes, XSecure_Sha3Hash *Hash)
++{
++    int Status = XSecure_ShaStart(Sha, XSECURE_SHA3_384);
++    if (Status != XST_SUCCESS) {
++        return Status;
++    }
++    if (FirstBytes != 0U) {
++        Status = XSecure_ShaUpdate(Sha, (UINTPTR)First, FirstBytes);
++        if (Status != XST_SUCCESS) {
++            return Status;
++        }
++    }
++    Status = XSecure_ShaUpdate(Sha, (UINTPTR)Last, LastBytes);
++    if (Status != XST_SUCCESS) {
++        return Status;
++    }
++    return XSecure_ShaFinish(Sha, (u64)(UINTPTR)Hash, XLOADER_SHA3_LEN);
++}
++
++static int XPlm_VerifyRsa(XSecure_Rsa *Rsa, u8 *Key, u8 *Signature, u8 *Hash)
++{
++    int Status = XSecure_RsaInitialize(Rsa, Key, Key + 512U, Key + 1024U);
++    if (Status != XST_SUCCESS) {
++        return Status;
++    }
++    return XLoader_RsaPssSignVerifyWithWorkspace(Hash, Rsa, Signature, 512U,
++        XPlm_VerifyRsaEm, sizeof(XPlm_VerifyRsaEm),
++        XPlm_VerifyRsaDb, sizeof(XPlm_VerifyRsaDb));
++}
++
++static int XPlm_VerifyKeyEncoding(const u8 *Key)
++{
++    /* Current contract is RSA-4096 / exponent 65537 in image byte order. */
++    return ((Key[0] & 0x80U) != 0U) && (Key[1024] == 0U) &&
++        (Key[1025] == 1U) && (Key[1026] == 0U) && (Key[1027] == 1U);
++}
++
++static void XPlm_VerifyCrypto(XPlmi_Cmd *Cmd, u32 Api)
++{
++    struct mango_plmv_request *Req = &XPlm_VerifyAssembly.Request.partition;
++    XSecure_Aes *Aes = NULL;
++    XSecure_Sha *Sha = XSecure_GetSha3Instance(XSECURE_SHA_0_DEVICE_ID);
++    XSecure_Rsa *Rsa = XSecure_GetRsaInstance();
++    XSecure_AesKeySrc Key = XSECURE_AES_EFUSE_KEY;
++    XSecure_Sha3Hash Hash;
++    u32 I, Slot;
++    const u8 Initial = (Api == MANGO_PLMV_API_INIT_VERIFY);
++    const u8 AuthOnly = ((Req->key_source == 0U) || Initial);
++    u8 AesOwned = (u8)FALSE, ShaOwned = (u8)FALSE;
++    int Status = XST_FAILURE, Cleanup;
++#if defined(PLM_ENABLE_SHA_AES_EVENTS_QUEUING) && defined(XPLMI_IPI_DEVICE_ID)
++    XSecure_ResourceSts Resource;
++#endif
++    if ((Req->partition_index >= MANGO_PLMV_MAX_PARTITIONS) ||
++        ((Req->data_offset & 3U) != 0U) ||
++        ((Req->flags & ~MANGO_PLMV_FLAG_DPA_CM) != 0U) ||
++        (Req->auth_header != XPLM_VERIFY_AUTH_HEADER) ||
++        (Req->ph_revoke_id > 255U) || (Req->ac_revoke_id > 255U) ||
++        !XPlm_VerifyKeyEncoding(Req->ppk) || !XPlm_VerifyKeyEncoding(Req->spk)) {
++        Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_InvalidInput;
++        return;
++    }
++    if (Req->key_source == 0U) {
++        u8 Nonzero = 0U;
++        for (I = 0U; I < sizeof(Req->iv); ++I) {
++            Nonzero |= Req->iv[I];
++        }
++        for (I = 0U; I < sizeof(Req->secure_header); ++I) {
++            Nonzero |= Req->secure_header[I];
++        }
++        for (I = 0U; I < sizeof(Req->gcm_tag); ++I) {
++            Nonzero |= Req->gcm_tag[I];
++        }
++        if ((Req->flags != 0U) || (Nonzero != 0U)) {
++            Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_InvalidInput;
++            return;
++        }
++    } else if (Req->key_source == MANGO_PLMV_KEY_EFUSE_USER0) {
++        Key = XSECURE_AES_EFUSE_USER_KEY_0;
++    } else if (Req->key_source == MANGO_PLMV_KEY_EFUSE_AES) {
++        Key = XSECURE_AES_EFUSE_KEY;
++    } else {
++        Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_KeySourceUnsupported;
++        return;
++    }
++    if (AuthOnly == (u8)FALSE) {
++        Aes = XSecure_GetAesInstance();
++    }
++    if (((AuthOnly == (u8)FALSE) && (Aes == NULL)) || (Sha == NULL) || (Rsa == NULL)) {
++        return;
++    }
++    /* Reject active multipart crypto, including one owned by the same IPI. */
++    if (((Aes != NULL) && (Aes->AesState != XSECURE_AES_INITIALIZED)) ||
++        (Sha->ShaState != XSECURE_SHA_INITIALIZED)) {
++        goto BUSY;
++    }
++#if defined(PLM_ENABLE_SHA_AES_EVENTS_QUEUING) && defined(XPLMI_IPI_DEVICE_ID)
++    /* Avoid vendor deferred commands referencing an assembly we will clear. */
++    Status = XSecure_GetShaAndAesSts(&Resource);
++    if ((Status != XST_SUCCESS) || (Resource != XSECURE_RES_FREE)) {
++        goto BUSY;
++    }
++#endif
++    Status = XSecure_IpiEventHandling(Cmd, XPLMI_SHA3_CORE);
++    if (Status != XST_SUCCESS) {
++        goto BUSY;
++    }
++    ShaOwned = (u8)TRUE;
++    if (AuthOnly == (u8)FALSE) {
++        Status = XSecure_IpiEventHandling(Cmd, XPLMI_AES_CORE);
++        if (Status != XST_SUCCESS) {
++            Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_Busy;
++            goto CLEANUP;
++        }
++        AesOwned = (u8)TRUE;
++    }
++    Status = XPlm_VerifyKat(Aes, Sha, Req->flags);
++    if (Status != XST_SUCCESS) {
++        Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_SelfTestFailed;
++        goto CLEANUP;
++    }
++    Status = XPlm_VerifyHash(Sha, NULL, 0U, Req->ppk, sizeof(Req->ppk), &Hash);
++    if (Status != XST_SUCCESS) {
++        goto CLEANUP;
++    }
++    if (Initial) {
++        /* Blank PPK rows establish consistency with the INIT blob only. */
++        const u32 Invalid = XLOADER_EFUSE_MISC_CTRL_PPK0_INVLD | XLOADER_EFUSE_MISC_CTRL_PPK1_INVLD |
++                            XLOADER_EFUSE_MISC_CTRL_PPK2_INVLD;
++        Status = XST_FAILURE;
++        for (I = 0U; I < 2U; ++I) {
++            if (XLoader_CheckNonZeroPpk() != XST_FAILURE ||
++                (XPlmi_In32(XLOADER_EFUSE_MISC_CTRL_OFFSET) & Invalid) != 0U) {
++                break;
++            }
++            Status = Xil_SMemCmp_CT(Hash.Hash, sizeof(XPlm_VerifyAssembly.Request.proposed_ppk_hash), XPlm_VerifyAssembly.Request.proposed_ppk_hash,
++                                    sizeof(XPlm_VerifyAssembly.Request.proposed_ppk_hash), sizeof(XPlm_VerifyAssembly.Request.proposed_ppk_hash));
++            if (Status != XST_SUCCESS) {
++                break;
++            }
++        }
++        if (I != 2U) {
++            Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_PpkMismatch;
++            Status = XST_FAILURE;
++            goto CLEANUP;
++        }
++    } else {
++        for (Slot = 0U; Slot < 3U; ++Slot) {
++            Status = XLoader_IsPpkValid((XLoader_PpkSel)Slot, Hash.Hash);
++            if (Status == XST_SUCCESS) {
++                Status = XLoader_IsPpkValid((XLoader_PpkSel)Slot, Hash.Hash);
++                if (Status == XST_SUCCESS) {
++                    break;
++                }
++            }
++        }
++        if (Slot == 3U) {
++            Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_PpkMismatch;
++            goto CLEANUP;
++        }
++    }
++    for (I = 0U; I < 2U; ++I) {
++        Status = XLoader_VerifyRevokeId(Req->ph_revoke_id);
++        if (Status != XST_SUCCESS) {
++            break;
++        }
++        Status = XLoader_VerifyRevokeId(Req->ac_revoke_id);
++        if (Status != XST_SUCCESS) {
++            break;
++        }
++    }
++    if (Status != XST_SUCCESS) {
++        Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_Revoked;
++        goto CLEANUP;
++    }
++    Status = XPlm_VerifyHash(Sha, &Req->auth_header, 8U, Req->spk, sizeof(Req->spk), &Hash);
++    if (Status != XST_SUCCESS) {
++        goto CLEANUP;
++    }
++    Status = XPlm_VerifyRsa(Rsa, Req->ppk, Req->spk_signature, Hash.Hash);
++    if (Status != XST_SUCCESS) {
++        Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_SpkSignature;
++        goto CLEANUP;
++    }
++    Status = XPlm_VerifyRsa(Rsa, Req->spk, Req->partition_signature, Req->partition_digest);
++    if (Status != XST_SUCCESS) {
++        Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_PartitionSignature;
++        goto CLEANUP;
++    }
++    if (AuthOnly != (u8)FALSE) {
++        Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = Initial ? MangoPlmvResult_InitSignature : MangoPlmvResult_PassAuthOnly;
++        goto CLEANUP;
++    }
++    Status = XSecure_AesSetDpaCm(Aes, Req->flags & MANGO_PLMV_FLAG_DPA_CM);
++    if ((Status == (int)XSECURE_AES_DPA_CM_NOT_SUPPORTED) && (Req->flags == 0U)) {
++        Status = XST_SUCCESS;
++    }
++    if (Status != XST_SUCCESS) {
++        goto CLEANUP;
++    }
++    Status = XSecure_AesDecryptInit(Aes, Key, XSECURE_AES_KEY_SIZE_256, (UINTPTR)Req->iv);
++    if (Status != XST_SUCCESS) {
++        goto CLEANUP;
++    }
++    Status = XSecure_AesCfgKupKeyNIv(Aes, (u8)TRUE);
++    if (Status != XST_SUCCESS) {
++        goto CLEANUP;
++    }
++    Status = XSecure_AesDecryptUpdate(Aes, (UINTPTR)Req->secure_header,
++        XSECURE_AES_NO_CFG_DST_DMA, sizeof(Req->secure_header), (u8)TRUE);
++    if (Status != XST_SUCCESS) {
++        goto CLEANUP;
++    }
++    Status = XSecure_AesDecryptFinal(Aes, (UINTPTR)Req->gcm_tag);
++    if (Status == XST_SUCCESS) {
++        Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_Pass;
++    } else if (Status == (int)XSECURE_AES_GCM_TAG_MISMATCH) {
++        Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_TagMismatch;
++    }
++CLEANUP:
++    /* Only release resources acquired here. Cleanup errors revoke Pass. */
++    if (AesOwned != (u8)FALSE) {
++        Cleanup = XSecure_AesCfgKupKeyNIv(Aes, (u8)FALSE);
++        Cleanup |= XSecure_AesKeyZero(Aes, XSECURE_AES_KUP_KEY);
++        Cleanup |= XSecure_AesInitialize(Aes, Aes->PmcDmaPtr);
++        Cleanup |= XSecure_MakeResFree(XPLMI_AES_CORE);
++        if (Cleanup != XST_SUCCESS) {
++            Status = Cleanup;
++            Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_Internal;
++        }
++    }
++    if (ShaOwned != (u8)FALSE) {
++        XSecure_SetReset(Sha->BaseAddress, XSECURE_SHA3_RESET_OFFSET);
++        Sha->ShaState = XSECURE_SHA_INITIALIZED;
++        Cleanup = XSecure_MakeResFree(XPLMI_SHA3_CORE);
++        if (Cleanup != XST_SUCCESS) {
++            Status = Cleanup;
++            Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_Internal;
++        }
++    }
++    (void)Xil_SecureZeroize((u8 *)&Hash, sizeof(Hash));
++    (void)Xil_SecureZeroize((u8 *)XPlm_VerifyRsaEm, sizeof(XPlm_VerifyRsaEm));
++    (void)Xil_SecureZeroize((u8 *)XPlm_VerifyRsaDb, sizeof(XPlm_VerifyRsaDb));
++    Cmd->Response[MANGO_PLMV_IPI_R_VENDOR_STATUS] = (u32)Status;
++    return;
++BUSY:
++    Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_Busy;
++    Cmd->Response[MANGO_PLMV_IPI_R_VENDOR_STATUS] = XST_DEVICE_BUSY;
++}
++
++static int XPlm_VerifyFrame(XPlmi_Cmd *Cmd, u32 Api)
++{
++    u32 Seq, FrameBytes, Transaction, Total, Offset, Bytes, I, NextSeq;
++    u32 *Dst;
++    XPlm_VerifyResponseInit(Cmd);
++    if (Cmd->IpiMask != XPLM_VERIFY_REQUESTER) {
++        return XPlm_VerifyReply(Cmd, MANGO_PLMV_IPI_E_REQUESTER);
++    }
++    if ((Cmd->Len != MANGO_PLMV_IPI_REQ_LEN) || (Cmd->Payload == NULL)) {
++        goto BAD_FRAME;
++    }
++    Seq = Cmd->Payload[MANGO_PLMV_IPI_W_SEQ];
++    Cmd->Response[MANGO_PLMV_IPI_R_SEQ] = Seq;
++    FrameBytes = Cmd->Payload[MANGO_PLMV_IPI_W_LEN];
++    if ((Seq == 0U) || (FrameBytes <= MANGO_PLMV_FRAGMENT_HEADER_BYTES) ||
++        (FrameBytes > MANGO_PLMV_FRAME_MAX_BYTES) || ((FrameBytes & 3U) != 0U)) {
++        goto BAD_FRAME;
++    }
++    Transaction = XPlmi_In32(MANGO_PLMV_REQ_ADDR);
++    Total = XPlmi_In32(MANGO_PLMV_REQ_ADDR + 4U);
++    Offset = XPlmi_In32(MANGO_PLMV_REQ_ADDR + 8U);
++    Bytes = XPlmi_In32(MANGO_PLMV_REQ_ADDR + 12U);
++    if ((Transaction == 0U) || (Total != ((Api == MANGO_PLMV_API_INIT_VERIFY) ? MANGO_PLMV_INIT_REQ_BYTES : MANGO_PLMV_REQ_BYTES)) ||
++        (Bytes != FrameBytes - MANGO_PLMV_FRAGMENT_HEADER_BYTES) ||
++        (Offset > Total) || (Bytes > Total - Offset) || ((Offset & 3U) != 0U)) {
++        goto BAD_FRAME;
++    }
++    if (Offset == 0U) {
++        if ((XPlm_VerifyAssembly.Received != 0U) || (Transaction != Seq) ||
++            (Bytes != MANGO_PLMV_FRAGMENT_DATA_BYTES)) {
++            goto BAD_FRAME;
++        }
++        XPlm_VerifyAssembly.Api = Api;
++        XPlm_VerifyAssembly.Transaction = Transaction;
++    } else {
++        NextSeq = XPlm_VerifyAssembly.LastSeq + 1U;
++        if (NextSeq == 0U) {
++            NextSeq = 1U;
++        }
++        if ((XPlm_VerifyAssembly.Received == 0U) ||
++            (Api != XPlm_VerifyAssembly.Api) || (Transaction != XPlm_VerifyAssembly.Transaction) ||
++            (Offset != XPlm_VerifyAssembly.Received) || (Seq != NextSeq) ||
++            (Bytes != Total - Offset)) {
++            goto BAD_FRAME;
++        }
++    }
++    Dst = (u32 *)(void *)((u8 *)&XPlm_VerifyAssembly.Request + Offset);
++    for (I = 0U; I < Bytes / 4U; ++I) {
++        Dst[I] = XPlmi_In32(MANGO_PLMV_REQ_ADDR + MANGO_PLMV_FRAGMENT_HEADER_BYTES + I * 4U);
++    }
++    XPlm_VerifyAssembly.Received += Bytes;
++    XPlm_VerifyAssembly.LastSeq = Seq;
++    if (XPlm_VerifyAssembly.Received != Total) {
++        Cmd->Response[MANGO_PLMV_IPI_R_RESULT] = MangoPlmvResult_MoreData;
++    } else {
++        XPlm_VerifyCrypto(Cmd, Api);
++        (void)Xil_SecureZeroize((u8 *)&XPlm_VerifyAssembly, sizeof(XPlm_VerifyAssembly));
++    }
++    return XPlm_VerifyReply(Cmd, MANGO_PLMV_IPI_OK);
++BAD_FRAME:
++    (void)Xil_SecureZeroize((u8 *)&XPlm_VerifyAssembly, sizeof(XPlm_VerifyAssembly));
++    return XPlm_VerifyReply(Cmd, MANGO_PLMV_IPI_E_ARGS);
++}
++
++static int XPlm_VerifyPartition(XPlmi_Cmd *Cmd)
++{
++    return XPlm_VerifyFrame(Cmd, MANGO_PLMV_API_PARTITION_VERIFY);
++}
++
++static int XPlm_VerifyInitial(XPlmi_Cmd *Cmd)
++{
++    return XPlm_VerifyFrame(Cmd, MANGO_PLMV_API_INIT_VERIFY);
++}
++
++int XPlm_VerifyInit(void)
++{
++    u64 Now = XPlmi_GetTimerValue();
++    XPlm_VerifyGeneration = (u32)Now ^ (u32)(Now >> 32U);
++    if (XPlm_VerifyGeneration == 0U) {
++        XPlm_VerifyGeneration = 1U;
++    }
++    (void)Xil_SecureZeroize((u8 *)&XPlm_VerifyAssembly, sizeof(XPlm_VerifyAssembly));
++    XPlmi_ModuleRegister(&XPlm_VerifyModule);
++    XPlmi_Printf(DEBUG_GENERAL, "RSA/AES partition verify module 0x81 initialized\n\r");
++    return XST_SUCCESS;
++}
+--- /dev/null
++++ b/lib/sw_apps/versal_plm/src/versal/xplm_verify.h
+@@ -0,0 +1,8 @@
++/******************************************************************************
++ * Copyright (c) 2026 MangoBoost, Inc. All rights reserved.
++ * SPDX-License-Identifier: MIT
++ ******************************************************************************/
++#ifndef XPLM_VERIFY_H
++#define XPLM_VERIFY_H
++int XPlm_VerifyInit(void);
++#endif
+--- a/lib/sw_services/xilloader/src/common/server/xloader_auth_enc.c
++++ b/lib/sw_services/xilloader/src/common/server/xloader_auth_enc.c
+@@ -1,6 +1,7 @@
+ /******************************************************************************
+ * Copyright (c) 2020 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2022 - 2025 Advanced Micro Devices, Inc. All Rights Reserved.
++* Copyright (c) 2026 MangoBoost, Inc. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
+ 
+@@ -1491,21 +1492,25 @@
+  ******************************************************************************/
+ int XLoader_RsaPssSignVerify( u8 *MsgHash, XSecure_Rsa *RsaInstPtr, u8 *Signature, u32 KeySize)
+ {
++	/* Keep boot / authenticated-JTAG workspace placement unchanged. */
++	XLoader_StoreSecureData *StoreSecureDataPtr = (XLoader_StoreSecureData *)
++		(UINTPTR)(XPLMI_PMCRAM_CHUNK_MEMORY_1);
++	return XLoader_RsaPssSignVerifyWithWorkspace(MsgHash, RsaInstPtr, Signature,
++		KeySize, StoreSecureDataPtr->RsaSha3Array,
++		sizeof(StoreSecureDataPtr->RsaSha3Array), StoreSecureDataPtr->Buffer,
++		sizeof(StoreSecureDataPtr->Buffer));
++}
++
++/* Same vendor RSA-PSS algorithm, with bounded caller-owned scratch arrays. */
++int XLoader_RsaPssSignVerifyWithWorkspace(u8 *MsgHash, XSecure_Rsa *RsaInstPtr,
++	u8 *Signature, u32 KeySize, u8 *XSecure_RsaSha3Array, u32 RsaArrayBytes,
++	u8 *Buffer, u32 BufferBytes)
++{
+ 	volatile int Status = XST_FAILURE;
+ 	int ClearStatus = XST_FAILURE;
+ 	volatile u32 DbTmp;
+ 	XSecure_Sha3Hash MPrimeHash;
+ 	volatile u8 HashTmp;
+-	/* To reduce stack usage, RsaSha3Array and Buffer are moved to a structure
+-	 * called XLoader_StoreSecureData which resides at XPLMI_PMC_CHUNK_MEMORY_1.
+-	 */
+-	XLoader_StoreSecureData *StoreSecureDataPtr = (XLoader_StoreSecureData *)
+-		(UINTPTR)(XPLMI_PMCRAM_CHUNK_MEMORY_1);
+-	u8 *XSecure_RsaSha3Array = StoreSecureDataPtr->RsaSha3Array;
+-	/**
+-	 * - Initialise Buffer variable to store HashMgf and DB.
+-	 */
+-	u8 *Buffer = StoreSecureDataPtr->Buffer;
+ 	XLoader_Vars Xsecure_Varsocm __attribute__ ((aligned(32U)));
+ 	volatile u32 Index;
+ 	u32 IndexTmp;
+@@ -1513,6 +1518,15 @@
+ 	u8 *DataHash = (u8 *)MsgHash;
+ 	u32 MaskedDbLen = KeySize - XLOADER_SHA3_LEN - 1U;
+ 	u32 DbLen = KeySize - (2U * XLOADER_SHA3_LEN) - 2U;
++
++	/* The original wrapper retains PMC storage. Runtime preflight supplies TMR. */
++	if ((MsgHash == NULL) || (RsaInstPtr == NULL) || (Signature == NULL) ||
++		(XSecure_RsaSha3Array == NULL) || (Buffer == NULL) ||
++		(KeySize != XLOADER_PARTITION_SIG_SIZE) ||
++		(RsaArrayBytes < XLOADER_PARTITION_SIG_SIZE) ||
++		(BufferBytes < XLOADER_RSA_PSS_BUFFER_LEN)) {
++		return XST_FAILURE;
++	}
+ 
+ 	Status = XPlmi_MemSetBytes(XSecure_RsaSha3Array, XLOADER_PARTITION_SIG_SIZE,
+ 				0U, XLOADER_PARTITION_SIG_SIZE);
+--- a/lib/sw_services/xilloader/src/common/server/xloader_auth_enc.h
++++ b/lib/sw_services/xilloader/src/common/server/xloader_auth_enc.h
+@@ -1,6 +1,7 @@
+ /******************************************************************************
+ * Copyright (c) 2020 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2022 - 2025, Advanced Micro Devices, Inc. All Rights Reserved.
++* Copyright (c) 2026 MangoBoost, Inc. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
+ 
+@@ -704,6 +705,9 @@
+ 	u32 BlockSize, u8 Last);
+ #ifndef PLM_RSA_EXCLUDE
+ int XLoader_RsaPssSignVerify(u8 *MsgHash, XSecure_Rsa *RsaInstPtr, u8 *Signature, u32 KeySize);
++int XLoader_RsaPssSignVerifyWithWorkspace(u8 *MsgHash, XSecure_Rsa *RsaInstPtr,
++	u8 *Signature, u32 KeySize, u8 *XSecure_RsaSha3Array, u32 RsaArrayBytes,
++	u8 *Buffer, u32 BufferBytes);
+ #endif
+ void XLoader_ClearKatOnPPDI(XilPdi *PdiPtr, u32 PlmKatMask);
+ int XLoader_IsPpkValid(XLoader_PpkSel PpkSelect, const u8 *PpkHash);

@@ -1,3 +1,4 @@
+// Copyright (c) 2026 MangoBoost, Inc.
 // The PROVISION image, SIGNED. Needed once PPK0_HASH is burned: the ROM then
 // rejects an unsigned image (0x345) and all further eFUSE work - read-back
 // included - has to be signed. Ships alongside the unsigned one.
@@ -52,7 +53,7 @@ new_bif:
     partition
     {
       @APP_ATTR@
-      file = mblp_prov/files/mblp-prov.elf
+      file = mblp/files/mblp.elf
       authentication = rsa
       encryption = aes
       blocks = 1728(*)

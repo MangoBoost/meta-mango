@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 MangoBoost, Inc.
 """Read the BIF Vivado shipped inside the board XSA and re-express it for us.
 
 Step helper for ../_make_zip.sh; see ../README.md. The PL/PMC/PSM partition set
@@ -15,13 +16,12 @@ import sys
 
 # --------------------------------------------------------------- substitutions
 
-# The partition files we do NOT take from the XSA: the image must boot the
-# PLM/PSM PetaLinux built (the eFUSE-capable PLM for the provision profile),
-# not Vivado's. Keyed by the path as it appears in the XSA's BIF.
+# Partition files taken from our build, not the XSA. Both profiles share the
+# project's write-all PLM ELF. Keyed by the path as it appears in the XSA's BIF.
 SUBSTITUTE = {
     "gen_files/plm.elf": {
-        "golden": ("mblp/files/plm.elf", "mango_plm"),
-        "provision": ("mblp_prov/files/plm-prov.elf", "mango_plm"),
+        "golden": ("common/files/plm.elf", "mango_plm"),
+        "provision": ("common/files/plm.elf", "mango_plm"),
     },
     "static_files/psm_fw.elf": {
         "golden": ("common/files/psmfw.elf", "mango_psmfw"),
@@ -275,7 +275,7 @@ def main():
 
     if not os.path.isdir(args.xsa_dir):
         sys.exit(f"ERROR: {args.xsa_dir} not found - "
-                 "run wrap-package.sh --secured first (it unpacks the XSA).")
+                 "run collect-signing-materials.sh first (it unpacks the XSA).")
 
     name, attrs, images = load(args.xsa_dir)
 

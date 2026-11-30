@@ -1,0 +1,41 @@
+From: hyunjun.kim <hyunjun.kim@mangoboost.io>
+Subject: [PATCH] xilplmi: define user-module indices before the inline helper
+
+Shared by the product verifier (0x81) and SPDM (0x80). Keep the
+replacement lists identical to xplmi_modules.h.
+Also adds the MangoBoost notice to xplm_hooks.c, which both modules
+modify; this patch is applied whenever either module is enabled.
+
+Upstream-Status: Inappropriate [MangoBoost user modules]
+Signed-off-by: hyunjun.kim <hyunjun.kim@mangoboost.io>
+
+--- a/lib/sw_apps/versal_plm/src/versal/xplm_hooks.c
++++ b/lib/sw_apps/versal_plm/src/versal/xplm_hooks.c
+@@ -1,6 +1,7 @@
+ /******************************************************************************
+ * Copyright (c) 2019 - 2022 Xilinx, Inc. All rights reserved.
+ * Copyright (c) 2022 - 2024 Advanced Micro Devices, Inc. All Rights Reserved.
++* Copyright (c) 2026 MangoBoost, Inc. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
+ 
+--- a/lib/sw_services/xilplmi/src/common/server/xplmi_cmd.h
++++ b/lib/sw_services/xilplmi/src/common/server/xplmi_cmd.h
+@@ -1,6 +1,7 @@
+ /******************************************************************************
+ * Copyright (c) 2018 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (C) 2022 - 2025 Advanced Micro Devices, Inc. All Rights Reserved.
++* Copyright (c) 2026 MangoBoost, Inc. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
+ 
+@@ -78,6 +79,9 @@
+ #define XPLMI_CMD_RESP_SIZE			(7U)
+ #define XPLMI_CMD_RESUME_DATALEN		(8U)
+ #define XPLMI_CMD_MODULE_ID_SHIFT		(8U)
++/* User-module inline helper is parsed before xplmi_modules.h defines these. */
++#define XPLMI_MAX_MODULES			(15U)
++#define XPLMI_USER_MODULE_START_INDEX	( XPLMI_MAX_MODULES )
+ #define XPLMI_CMD_SLR_ID_MASK           (0X000000C0U)              /* Mask for extracting SlrIndex */
+ #define XPLMI_SLR_ID_ZEROISE            ~(XPLMI_CMD_SLR_ID_MASK)  /* Mask for making SlrIndex Zero after use*/
+ #define XPLMI_SLR_INDEX_SHIFT           (6U)                       /* Shift value for extracting SLRIndex */

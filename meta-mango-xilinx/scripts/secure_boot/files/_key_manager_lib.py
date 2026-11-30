@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 MangoBoost, Inc.
 """Helpers for key_manager.sh. Parsing, slot choice, BIF editing and image checks live
 here so the shell script only sequences runs. Nothing in this file prints a key
 value: keys are identified by the first 12 hex digits of their sha256.
@@ -6,6 +7,11 @@ value: keys are identified by the first 12 hex digits of their sha256.
 Every subcommand exits 0 on success and 1 with a message on stderr otherwise.
 """
 import argparse
+import ctypes
+from contextlib import contextmanager
+import json
+import shutil
+from pathlib import Path
 import hashlib
 import importlib.util
 import os
@@ -13,35 +19,29 @@ import re
 import struct
 import subprocess
 import sys
+import stat
+import tempfile
 
 # Versal key-source words as stored in the image (read little-endian).
 KEYSRC_NONE = 0x00000000
 KEYSRC_EFUSE_RED = 0xA5C3C5A3
-KEYSRC_EFUSE_USER_KEY0 = 0x5C3CA5A3   # 2026-09-22 build, bootgen 2025.2.1, 14 partitions
-# Not confirmed. Fill in only when a test build and UG1283 agree; until then the
-# USER_KEY1 path is refused for real runs (dry runs still report it).
-KEYSRC_EFUSE_USER_KEY1 = None
-KEYSRC_USER = {0: KEYSRC_EFUSE_USER_KEY0, 1: KEYSRC_EFUSE_USER_KEY1}
 
-# Boot header / IHT / PHT offsets, confirmed against 'bootgen -read'.
+# Boot header / IHT offsets, confirmed against 'bootgen -read'.
 BH_KEYSRC = 0x18
 BH_METAHDR_OFF = 0xC4
 PLM_AC_OFF = 0xF80
 IHT_TOTAL_IMAGES = 0x04
 IHT_TOTAL_PARTS = 0x0C
-IHT_PHT_OFF = 0x10          # words
 IHT_KEYSRC = 0x40
 IHT_HDR_AC = 0x48           # words
-PHT_NEXT = 0x0C             # words
-PHT_ID = 0x30
-PHT_AC_OFF = 0x34           # words
-PHT_KEYSRC = 0x44
 AC_PPK = 0x40
 AC_PPK_LEN = 0x404          # mod 512 + mod ext 512 + exp 4
 
 NO_VALUE = ('-', '0', '')
 LINE_RE = re.compile(r'^([A-Z0-9_]+)\s*=\s*([^#]*?)\s*(?:#\s?(.*))?$')
 HEADER_KEYS = ('FORMAT', 'GENERATED', 'PROJECT', 'ARMED')
+
+EFUSE_INPUT = {'AES_KEY', 'METAHEADER_IV', 'PLM_IV'} | {f'PPK{i}_HASH' for i in range(3)} | {f'REVOKE_ID_{i}' for i in range(8)}
 
 
 def die(msg):
@@ -54,7 +54,6 @@ def fid(data):
     if isinstance(data, str):
         data = data.encode()
     return hashlib.sha256(data).hexdigest()[:12]
-
 
 def read_hex(path, nibbles):
     try:
@@ -70,8 +69,8 @@ def read_hex(path, nibbles):
     return v
 
 
-def load_fwtool(path):
-    spec = importlib.util.spec_from_file_location('fwtool', path)
+def load_fwtool(path, name='fwtool'):
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -89,6 +88,8 @@ class KeyFile:
             die(f"cannot read {path}: {e}")
         self.header, self.fields = {}, {}      # name -> (index, value, comment)
         for i, raw in enumerate(self.lines):
+            if re.search(r'#\s*armed\s*:', raw, re.I):
+                die(f'{path}:{i + 1}: legacy ARMED comment requires explicit conversion')
             if raw.lstrip().startswith('#') or not raw.strip():
                 continue
             m = LINE_RE.match(raw.strip())
@@ -96,13 +97,20 @@ class KeyFile:
                 die(f"{path}:{i + 1}: not 'NAME = VALUE': {raw!r}")
             name, value, comment = m.group(1), m.group(2).strip(), (m.group(3) or '').strip()
             if name in HEADER_KEYS:
+                if name in self.header:
+                    die(f'{path}:{i + 1}: duplicate {name}')
                 self.header[name] = (i, value)
             else:
+                if name not in EFUSE_INPUT:
+                    die(f'{path}:{i + 1}: removed/unknown field {name}; explicit legacy conversion required')
                 if name in self.fields:
                     die(f"{path}:{i + 1}: {name} appears twice")
                 self.fields[name] = (i, value, comment)
         if self.header.get('FORMAT', (0, ''))[1] != 'mango-efuse-keys/1':
             die(f"{path}: FORMAT is not mango-efuse-keys/1")
+
+        if any(n not in EFUSE_INPUT for n in self.armed()):
+            die(f'{path}: unsupported ARMED field; explicit legacy conversion required')
 
     def value(self, name):
         v = self.fields.get(name, (0, '-', ''))[1]
@@ -164,7 +172,7 @@ def source_tail(comment):
 
 # ------------------------------------------------------------------ plan
 # Fields the before key set burned at provisioning and that no later burn may change.
-FIXED = ('PPK0_HASH', 'METAHEADER_IV', 'PLM_IV', 'BLACK_IV', 'DATA_PARTITION_IV')
+FIXED = ('PPK0_HASH', 'METAHEADER_IV', 'PLM_IV')
 
 
 def provisioned(a):
@@ -175,11 +183,7 @@ def provisioned(a):
 
 
 REVOKE_ROWS = tuple(f"REVOKE_ID_{i}" for i in range(8))
-# Revoke IDs 0..239 belong to production images. 240..255 (REVOKE_ID_7 bits 16..31) are
-# reserved: no production rule may ever burn them, and production images never carry
-# them. What uses that range is decided separately; the reservation is decided now.
-REVOKE_PROD_MAX = 239
-REVOKE_RESERVED_MASK_ROW7 = 0xFFFF0000
+REVOKE_ID_MAX = 255
 
 
 def revoke_rows(kf):
@@ -188,29 +192,20 @@ def revoke_rows(kf):
 
 
 def next_id(rows):
-    """The revoke ID a new production image is signed with: one above the highest
-    revoked production ID (0 when none is revoked). IDs are used in sequence 0, 1, 2,
-    ...; every ID at or below the highest revoked one counts as spent, so a new image
-    never reuses one. The reserved range 240..255 is neither counted nor returned."""
-    top = max((i for i in range(REVOKE_PROD_MAX + 1) if (rows[i // 32] >> (i % 32)) & 1), default=-1)
-    if top >= REVOKE_PROD_MAX:
-        die(f"revoke ID {REVOKE_PROD_MAX} is revoked - no production ID is left to sign a new image with "
-            f"(240..255 are reserved)")
+    """Return one above the highest revoked ID; never reuse holes."""
+    top = max((i for i in range(256) if (rows[i // 32] >> (i % 32)) & 1), default=-1)
+    if top == REVOKE_ID_MAX:
+        die("revoke ID 255 is revoked - no ID remains for a new image")
     return top + 1
-
-
-def reserved_bits(rows):
-    """The reserved IDs (240..255) set in a row set, as a list, for refusals."""
-    return [240 + b for b in range(16) if (rows[7] >> (16 + b)) & 1]
 
 
 def revoke_mask_upto(n):
     """The eight REVOKE_ID rows with every ID 0..n set. Revoking an ID revokes every
     lower one too: a board that refuses ID n must not accept an older image either, and
     a register of which lower IDs were skipped is exactly what nobody keeps."""
-    if not 0 <= n <= REVOKE_PROD_MAX - 1:
-        die(f"revoke ID {n}: production IDs are 0..{REVOKE_PROD_MAX}, and {REVOKE_PROD_MAX} itself cannot be "
-            f"revoked (no ID would be left to sign with); 240..255 are reserved")
+    if not 0 <= n <= REVOKE_ID_MAX - 1:
+        die(f"revoke ID {n}: production IDs are 0..{REVOKE_ID_MAX}, and {REVOKE_ID_MAX} itself cannot be "
+            f"revoked (no ID would be left to sign with)")
     rows = []
     for i in range(8):
         lo, hi = 32 * i, 32 * i + 31
@@ -225,7 +220,7 @@ def revoke_mask_upto(n):
 
 def revoke_holes(rows):
     """IDs below the highest revoked one that are NOT revoked - a non-cumulative mask."""
-    top = max((i for i in range(REVOKE_PROD_MAX + 1) if (rows[i // 32] >> (i % 32)) & 1), default=-1)
+    top = max((i for i in range(REVOKE_ID_MAX + 1) if (rows[i // 32] >> (i % 32)) & 1), default=-1)
     return [i for i in range(top) if not (rows[i // 32] >> (i % 32)) & 1]
 
 
@@ -255,11 +250,7 @@ def cmd_revoke(a):
 
 
 def cmd_plan(a):
-    """Decide what the burn image writes, from the two key sets alone. The card is not
-    known here: it is assumed to be in the state the before key set describes - its
-    provisioning (red key, PSK in PPK0, IVs) plus any revoke rows its efuse_keys.txt
-    carries - with the user slots empty. --user-slot 1 picks USER_KEY1 for a card
-    that already used USER_KEY0."""
+    """Legacy revoke-only plan; the AES red key cannot change."""
     burned = provisioned(a)
     after_key = read_hex(a.after_key, 64)
     before, after = KeyFile(a.before_efuse), KeyFile(a.after_efuse)
@@ -275,10 +266,6 @@ def cmd_plan(a):
     #    provisioning firmware that writes only the new bits (mango-bsp gate 4 revoke
     #    rule); a row that is blank on the card works with any firmware.
     b_rows, a_rows = revoke_rows(before), revoke_rows(after)
-    new_reserved = reserved_bits([0] * 7 + [(a_rows[7] & ~b_rows[7]) & REVOKE_RESERVED_MASK_ROW7])
-    if new_reserved:
-        bad.append(f"REVOKE_ID_7: the after set revokes reserved ID(s) {new_reserved} (240..255 are "
-                   f"reserved and never burned by a production rule)")
     rv_arm, rv_grow = [], []
     for i, (bv, av) in enumerate(zip(b_rows, a_rows)):
         if bv & ~av:
@@ -298,33 +285,14 @@ def cmd_plan(a):
         die(f"FAIL: the AES key differs between before (secret_key.txt id {fid(burned['AES_KEY'])}) "
             f"and after (id {fid(after_key)}). The red key is burned once and never changes; "
             f"a re-provision only adds revoke bits. Restore the before tree's secret_key.txt.")
-    aes_change = False
-    user_n, burn_slot = a.user_slot, None
-    if aes_change:
-        held = {n: before.value(f"USER_KEY{n}") for n in (0, 1)}
-        have = [n for n, v in held.items() if v == after_key]
-        if have:
-            user_n = have[0]                       # already there: structure only
-        else:
-            if held[user_n]:
-                other = 1 - user_n
-                die(f"USER_KEY{user_n} already holds a different key on this card (per the before "
-                    f"tree's efuse_keys.txt); a user key cannot be rewritten"
-                    + (f" - use --user-slot {other}" if not held[other] else ""))
-            burn_slot = f"USER_KEY{user_n}"
-    arm = ([burn_slot] if burn_slot else []) + [r for r, _ in rv_arm]
+    arm = [r for r, _ in rv_arm]
     if not arm:
         die("the after key set is the same as the before one - nothing to burn")
     prov_rid, prod_rid = next_id(b_rows), next_id(a_rows)
-    ks = KEYSRC_USER[user_n] if aes_change else KEYSRC_EFUSE_RED
-    print(f"AES_CHANGE={1 if aes_change else 0}")
-    print(f"AES_SLOT={burn_slot or ''}")
-    print(f"USER_N={user_n}")
     print(f"ARM='{' '.join(arm)}'")
     print(f"REVOKE='{' '.join(f'{r}={v}' for r, v in rv_arm)}'")
     print(f"PROV_RID={prov_rid}")
     print(f"PROD_RID={prod_rid}")
-    print(f"KEYSRC_AFTER={'' if ks is None else f'0x{ks:08X}'}")
     print(f"BEFORE_KEY_ID={fid(burned['AES_KEY'])}")
     print(f"AFTER_KEY_ID={fid(after_key)}")
     print(f"REVOKE_GROW='{' '.join(rv_grow)}'")
@@ -332,14 +300,10 @@ def cmd_plan(a):
 
 
 def cmd_mkinit(a):
+    """Build init value requests; the serializer adds automatic key/hash locks."""
     _tpl = KeyFile(a.template)
-    _res = reserved_bits(revoke_rows(_tpl))
-    if _res:
-        die(f"{a.template}: REVOKE_ID_7 carries reserved ID(s) {_res} (240..255 are reserved)")
-    """First provisioning: the burn request is built from the key set itself, never
-    from efuse_keys.txt's ARMED line. It writes this set's red key, PPK0 hash, the
-    pinned IVs and PPK0_WR_LK, plus any REVOKE_ID rows the file carries a value for.
-    efuse_keys.txt serves as the format template and the source of revoke rows."""
+    if _tpl.armed() or any(_tpl.value(n) for n in ('PPK1_HASH', 'PPK2_HASH')):
+        die('init template carries a legacy arm plan or additional PPK; explicit conversion required')
     kf = KeyFile(a.template)
     rows = revoke_rows(kf)
     for name, (_i, value, _c) in list(kf.fields.items()):
@@ -348,8 +312,7 @@ def cmd_mkinit(a):
     burn = [('AES_KEY', read_hex(a.key, 64), f"armed; {a.key}"),
             ('PPK0_HASH', a.ppk.upper(), "armed; derived from RSA/psk1_rsa.pem"),
             ('METAHEADER_IV', a.iv_meta.upper(), "armed; _efuse_iv.sh"),
-            ('PLM_IV', a.iv_plm.upper(), "armed; _efuse_iv.sh"),
-            ('PPK0_WR_LK', '1', "armed; seals the PPK0 hash")]
+            ('PLM_IV', a.iv_plm.upper(), "armed; _efuse_iv.sh")]
     burn += [(r, f"{v:08X}", "armed; revoke bits") for r, v in zip(REVOKE_ROWS, rows) if v]
     for name, value, comment in burn:
         kf.set_field(name, value, comment)
@@ -377,9 +340,6 @@ def cmd_mkrun1(a):
     for name, value in provisioned(a).items():
         kf.set_field(name, value, "burned at provisioning, NOT armed this run")
     arm = []
-    if a.aes_slot:
-        kf.set_field(a.aes_slot, after_key, f"armed; {a.after_key}")
-        arm.append(a.aes_slot)
     for item in (a.revoke or '').split():
         row, value = item.split('=')
         kf.set_field(row, value, "armed; revoke bits from the after key set")
@@ -398,57 +358,6 @@ def cmd_mkrun2(a):
     kf.insert_comment(["key_manager.sh Run 2 work tree. NOT a burn request: no inject runs from it.",
                        "Value fields are reference only."])
     kf.write(a.out)
-
-
-# ------------------------------------------------------------------ editbif
-def cmd_editbif(a):
-    lines = open(a.src).read().split('\n')
-    keysrc_new = f"efuse_user_key{a.n}"
-    out, i, drops, swaps = [], 0, 0, 0
-    enc_re = re.compile(r'^\s*(encryption|blocks|keysrc|aeskeyfile)\s*=')
-    while i < len(lines):
-        line = lines[i]
-        code = line.split('//', 1)[0]
-        if re.match(r'^\s*(metaheader|partition)\s*$', code):
-            kind = code.strip()
-            j = i + 1
-            while '{' not in lines[j].split('//', 1)[0]:
-                j += 1
-            depth, k = 0, j
-            while True:
-                c = lines[k].split('//', 1)[0]
-                depth += c.count('{') - c.count('}')
-                if depth == 0:
-                    break
-                k += 1
-            body = lines[i:k + 1]
-            plain = kind == 'metaheader' or any(
-                re.search(r'type\s*=\s*(bootloader|pmcdata)\b', b.split('//', 1)[0]) for b in body)
-            for b in body:
-                if plain and enc_re.match(b):
-                    drops += 1
-                    continue
-                if not plain and re.match(r'^\s*keysrc\s*=\s*efuse_red_key\s*$', b):
-                    b = b.replace('efuse_red_key', keysrc_new)
-                    swaps += 1
-                out.append(b)
-            i = k + 1
-        else:
-            out.append(line)
-            i += 1
-    text = '\n'.join(out)
-    code_only = '\n'.join(l.split('//', 1)[0] for l in out)
-    if 'efuse_red_key' in code_only:
-        die("editbif: efuse_red_key still present after the edit")
-    n_aes = len(re.findall(r'^\s*aeskeyfile\s*=', code_only, re.M))
-    n_user = len(re.findall(r'^\s*keysrc\s*=\s*' + keysrc_new + r'\s*$', code_only, re.M))
-    if n_aes != n_user or n_user == 0:
-        die(f"editbif: {n_aes} aeskeyfile lines but {n_user} keysrc = {keysrc_new}")
-    if drops != 12:
-        die(f"editbif: removed {drops} encryption lines, expected 12 "
-            f"(4 each from metaheader, bootloader, pmcdata)")
-    open(a.out, 'w').write(text)
-    print(f"editbif : {drops} lines removed, {swaps} keysrc -> {keysrc_new}")
 
 
 # ------------------------------------------------------------------ setrid
@@ -490,12 +399,31 @@ def cmd_setrid(a):
     print(f"setrid  : {os.path.basename(a.out)} revoke_id = {a.id} on the metaheader and {n_part} partitions")
 
 
+def expected_arm(fw, requested):
+    """The first burn's one plan, which the request must name field for field."""
+    if not hasattr(fw, 'EFUSE_INIT_ARM'):
+        die("the firmware tool predates the fixed INIT plan: collect materials from a current mango-bsp")
+    plan = {name for name, bit in fw.EFUSE_BIT.items() if fw.EFUSE_INIT_ARM & (1 << bit)}
+    if set(requested) != {name for name in plan if fw.EFUSE_FIELDS[fw.EFUSE_BIT[name]][1]}:
+        die("requested fields differ from the firmware's fixed INIT plan")
+    return plan
+
+
+def requested_blob(fw, values, arm):
+    expected_arm(fw, arm)
+    return fw.build_efuse_blob(values)
+
+
+def cmd_expected_arm(a):
+    print(' '.join(sorted(expected_arm(load_fwtool(a.fwtool), a.arm.split()))))
+
+
 # ---------------------------------------------------------------- blobcheck
 def cmd_blobcheck(a):
     fw = load_fwtool(a.fwtool)
     values, _adv = fw.parse_efuse_key_file(a.request)
     arm = a.arm.split()
-    expect = fw.build_efuse_blob(values, arm)
+    expect = requested_blob(fw, values, arm)
     with open(a.elf, 'rb') as f:
         off, size = fw.find_section(f, fw.EFUSE_KEYS_SECTION)
         f.seek(off)
@@ -504,7 +432,7 @@ def cmd_blobcheck(a):
     if size < len(expect):
         fails.append(f"section {size} B < blob {len(expect)} B")
     magic, ver, hlen, blen, present, armm, crc = struct.unpack(fw.FMT_EFUSE_KEYS_HDR, got[:24])
-    mask = sum(1 << fw.EFUSE_BIT[n] for n in arm)
+    mask = sum(1 << fw.EFUSE_BIT[n] for n in expected_arm(fw, arm))
     if (magic, ver, hlen, blen) != (fw.EFUSE_KEYS_MAGIC, fw.EFUSE_KEYS_VER, 24, len(expect)):
         fails.append("header magic/version/lengths")
     if present != mask or armm != mask:
@@ -537,7 +465,6 @@ def u32(b, off):
 def ac_ppk_hash(b, ac):
     return hashlib.sha3_384(b[ac + AC_PPK:ac + AC_PPK + AC_PPK_LEN]).hexdigest().upper()[:64]
 
-
 def cmd_imgcheck(a):
     b = open(a.bin, 'rb').read()
     fails, info = [], []
@@ -564,37 +491,10 @@ def cmd_imgcheck(a):
         if u32(b, ac + 4) != a.revoke_id:
             fails.append(f"{label} revoke_id {u32(b, ac + 4)}, expected {a.revoke_id}")
     info.append(f"revoke_id {a.revoke_id}")
-    if a.kind in ('before', 'prov'):
-        if bh_ks != KEYSRC_EFUSE_RED or iht_ks != KEYSRC_EFUSE_RED:
-            fails.append(f"keysrc BH 0x{bh_ks:08X} IHT 0x{iht_ks:08X}, expected efuse_red_key")
-        if a.images is not None and n_img != a.images:
-            fails.append(f"total_images {n_img} != bif image blocks {a.images}")
-    else:
-        want = int(a.keysrc, 16)
-        if bh_ks != KEYSRC_NONE or iht_ks != KEYSRC_NONE:
-            fails.append(f"keysrc BH 0x{bh_ks:08X} IHT 0x{iht_ks:08X}, expected 0 (plaintext)")
-        pht = u32(b, mh + IHT_PHT_OFF) * 4
-        if pht == 0:
-            fails.append("pht_offset is 0 - partition headers unreadable")
-        seen, first = 0, True
-        while pht and seen <= n_part:
-            ks = u32(b, pht + PHT_KEYSRC)
-            if first:
-                if ks != KEYSRC_NONE:
-                    fails.append(f"PLM partition keysrc 0x{ks:08X}, expected 0")
-                if u32(b, pht + PHT_AC_OFF) * 4 != PLM_AC_OFF:
-                    fails.append(f"PLM AC at 0x{u32(b, pht + PHT_AC_OFF) * 4:X}, not 0x{PLM_AC_OFF:X}")
-                first = False
-            elif ks != want:
-                fails.append(f"partition {seen} keysrc 0x{ks:08X}, expected 0x{want:08X}")
-            ac = u32(b, pht + PHT_AC_OFF) * 4
-            if ac and u32(b, ac + 4) != a.revoke_id:
-                fails.append(f"partition {seen} certificate revoke_id {u32(b, ac + 4)}, expected {a.revoke_id}")
-            seen += 1
-            pht = u32(b, pht + PHT_NEXT) * 4
-        if seen != n_part:
-            fails.append(f"walked {seen} partition headers, IHT says {n_part}")
-        info.append(f"{n_part - 1} partitions at 0x{want:08X}, PLM plaintext")
+    if bh_ks != KEYSRC_EFUSE_RED or iht_ks != KEYSRC_EFUSE_RED:
+        fails.append(f"keysrc BH 0x{bh_ks:08X} IHT 0x{iht_ks:08X}, expected efuse_red_key")
+    if a.images is not None and n_img != a.images:
+        fails.append(f"total_images {n_img} != bif image blocks {a.images}")
     if fails:
         die(f"imgcheck {a.kind} FAIL: " + '; '.join(fails))
     print(f"imgcheck {a.kind}: PASS ({', '.join(info)})")
@@ -678,15 +578,242 @@ def cmd_scan(a):
     print(f"scan    : {len(files)} files, {len(hits)} allowed hit(s), 0 outside the allow list")
 
 
+EFUSE_DATA_METADATA = 'efuse-data.json'
+EFUSE_DATA_FORMAT = 'mango-efuse-data/1'
+EFUSE_DATA_REQUIRED_KEYS = ('secret_key.txt', 'RSA/psk1_rsa.pem',
+                            'RSA/ssk1_rsa.pem', 'efuse_keys.txt')
+
+
+def _efuse_regular_tree(root):
+    """Reject links and special files before copying or publishing private data."""
+    for path in [root, *root.rglob('*')]:
+        mode = path.lstat().st_mode
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise ValueError(f'efuse-data: link or special file: {path}')
+
+
+def _efuse_validate_keys(root):
+    keys = root / 'keys'
+    _efuse_regular_tree(keys)
+    for name in EFUSE_DATA_REQUIRED_KEYS:
+        path = keys / name
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f'efuse-data: missing required key/config: {name}')
+    secret = (keys / 'secret_key.txt').read_text().strip().removesuffix(';')
+    if not re.fullmatch(r'[0-9a-fA-F]{64}', secret) or int(secret, 16) == 0:
+        raise ValueError('efuse-data: invalid secret_key.txt format')
+    for name in EFUSE_DATA_REQUIRED_KEYS[1:3]:
+        check = subprocess.run(['openssl', 'rsa', '-in', str(keys / name),
+                                '-check', '-noout', '-passin', 'pass:'],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if check.returncode:
+            raise ValueError(f'efuse-data: invalid RSA key: {name}')
+    fields = {}
+    for line in (keys / 'efuse_keys.txt').read_text().splitlines():
+        if re.search(r'#\s*armed\s*:', line, re.I):
+            raise ValueError('efuse-data: legacy ARMED comment requires explicit conversion')
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        match = LINE_RE.fullmatch(line.strip())
+        if not match or match[1] in fields:
+            raise ValueError('efuse-data: malformed or duplicate eFuse setting')
+        if match[1] not in EFUSE_INPUT | set(HEADER_KEYS):
+            raise ValueError(f'efuse-data: removed/unknown field {match[1]}; explicit conversion required')
+        fields[match[1]] = match[2].strip()
+    if fields.get('FORMAT') != 'mango-efuse-keys/1':
+        raise ValueError('efuse-data: unsupported eFuse configuration format')
+    if any(n not in EFUSE_INPUT for n in fields.get('ARMED', '').split() if n != '<none>'):
+        raise ValueError('efuse-data: unsupported ARMED field; explicit conversion required')
+    widths = {'AES_KEY': 64, 'PPK0_HASH': 64, 'METAHEADER_IV': 24, 'PLM_IV': 24}
+    for name, width in widths.items():
+        if not re.fullmatch(r'[0-9a-fA-F]{%d}' % width, fields.get(name, '')):
+            raise ValueError(f'efuse-data: missing or invalid {name}')
+    if fields['AES_KEY'].upper() != secret.upper():
+        raise ValueError('efuse-data: AES_KEY does not match secret_key.txt')
+    for name in REVOKE_ROWS:
+        if not re.fullmatch(r'-|0|[0-9a-fA-F]{8}', fields.get(name, '')):
+            raise ValueError(f'efuse-data: missing or invalid {name}')
+
+
+def efuse_data_read(source):
+    """Read exactly one modern or legacy efuse-data; never update its files."""
+    root = Path(source).resolve(strict=True)
+    _efuse_validate_keys(root)
+    metadata = root / EFUSE_DATA_METADATA
+    if metadata.exists():
+        _efuse_regular_tree(metadata)
+        info = json.loads(metadata.read_text())
+        if not isinstance(info, dict) or info.get('format') != EFUSE_DATA_FORMAT:
+            raise ValueError('efuse-data: unsupported metadata format')
+    else:
+        legacy = root / 'workspace.txt'
+        _efuse_regular_tree(legacy)
+        fields = {}
+        for line in legacy.read_text().splitlines():
+            if not line.strip() or line.lstrip().startswith('#'):
+                continue
+            match = LINE_RE.fullmatch(line.strip())
+            if not match or match[1] in fields:
+                raise ValueError('efuse-data: malformed legacy metadata')
+            fields[match[1]] = match[2].strip()
+        if fields.get('FORMAT') != 'mango-key-manager-workspace/2':
+            raise ValueError('efuse-data: unsupported legacy metadata format')
+        info = {'format': fields['FORMAT']}
+    return root, info
+
+
+def _efuse_publish(stage, out):
+    """Linux renameat2 publishes a whole directory atomically without replacement."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = libc.renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                       ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(stage), -100, os.fsencode(out), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(out))
+
+
+@contextmanager
+def publish_stage(target):
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(prefix='.efuse-data-', dir=target.parent) as tmp:
+        stage = Path(tmp)
+        yield stage
+        _efuse_publish(stage, target)
+
+
+def efuse_data_create(*, out, operation, material, build, validate, source=None):
+    """Build and validate stage via callbacks that raise on failure, then publish.
+    source=None reserves init keys; build must create keys and a signed result."""
+    source_root, source_info = efuse_data_read(source) if source is not None else (None, None)
+    raw_out = Path(out).absolute()
+    target = raw_out.resolve()
+    if os.path.lexists(raw_out) or target.exists():
+        raise ValueError('efuse-data: out already exists')
+    if source_root and (target == source_root or source_root in target.parents
+                        or target in source_root.parents):
+        raise ValueError('efuse-data: source and out overlap')
+    if not re.fullmatch(r'[a-z][a-z0-9-]*', operation):
+        raise ValueError('efuse-data: invalid operation name')
+    digest = hashlib.sha256()
+    with open(material, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    with publish_stage(target) as stage:
+        if source_root:
+            shutil.copytree(source_root / 'keys', stage / 'keys')
+        else:
+            (stage / 'keys').mkdir(mode=0o700)
+        build(stage)
+        validate(stage)
+        _efuse_regular_tree(stage)
+        _efuse_validate_keys(stage)
+        from _material import NAME_SUFFIX
+        signed = stage / (Path(material).name[:-len(NAME_SUFFIX)] + '-signed')
+        if not signed.is_dir() or not (signed / 'SHA256SUMS').is_file():
+            raise ValueError('efuse-data: build did not produce signed result')
+        info = {'format': EFUSE_DATA_FORMAT, 'operation': operation,
+                'source': str(source_root) if source_root else None,
+                'source_format': source_info['format'] if source_info else None,
+                'material_sha256': digest.hexdigest()}
+        release_info = json.loads((stage / 'release-info.json').read_text())
+        if (release_info.get('material_sha256') != digest.hexdigest() or
+                release_info.get('material_name') != Path(material).name):
+            raise ValueError('efuse-data: signing materials changed during generation')
+        for name in ('signing_slot', 'security_change', 'current_burn_request', 'iv_safety', 'ppk_slots'):
+            if name in release_info:
+                info[name] = release_info[name]
+        if operation == 'init':
+            info['confidential'] = release_info['confidential']
+            info['init_plan'] = release_info['init_plan']
+        (stage / EFUSE_DATA_METADATA).write_text(json.dumps(info, indent=2) + '\n')
+        for path in stage.rglob('*'):
+            path.chmod(0o700 if path.is_dir() else 0o600)
+    return target
+
+
+def secure_image(argv):
+    """Parse the public generation interface before touching any output."""
+    ap = argparse.ArgumentParser(prog='key_manager.sh', allow_abbrev=False)
+    for name in ('material', 'from', 'out'):
+        ap.add_argument('--' + name, dest='source' if name == 'from' else name)
+    ap.add_argument('--init', action='store_true')
+    ap.add_argument('--add', nargs=2, metavar=('TYPE', 'N'))
+    ap.add_argument('--revoke', nargs=2, metavar=('TYPE', 'N'))
+    seen = set()
+    for arg in argv:
+        if arg.startswith('--'):
+            option = arg.split('=', 1)[0]
+            if option in seen:
+                ap.error(f'duplicate option: {option}')
+            seen.add(option)
+    a = ap.parse_args(argv)
+    if not a.out:
+        ap.error('--out is required (a new directory)')
+    if not a.material or a.init == bool(a.source):
+        ap.error('--material and exactly one of --init or --from are required')
+    if (a.add or a.revoke) and not a.source:
+        ap.error('security changes require --from')
+    if a.add and a.revoke:
+        ap.error('select only one security change')
+    operation = 'init' if a.init else 'image-update'
+    change = a.add or a.revoke
+    if change:
+        kind, number = change
+        limit = 2 if kind == 'ppk' else 254
+        if (kind not in ('id', 'ppk') or (a.add and kind != 'ppk')
+                or not re.fullmatch(r'[0-9]+', number) or int(number) > limit):
+            ap.error('use --add ppk 0..2, --revoke ppk 0..2 or --revoke id 0..254')
+        operation = f"{kind}-{'add' if a.add else 'revoke'}"
+    try:
+        from _material import check_name, validate_material
+        check_name(a.material)
+        validate_material(a.material)
+
+        if operation == 'init':
+            from _initial_release import InitialRelease
+            initial = InitialRelease(a.material)
+            build, validate = initial.build, initial.validate
+        else:
+            from _image_update import ImageUpdate
+            update = ImageUpdate(a.source, a.material,
+                                 revoke_upto=int(a.revoke[1]) if operation == 'id-revoke' else None,
+                                 ppk_operation=operation if operation.startswith('ppk-') else None,
+                                 ppk_target=int(change[1]) if operation.startswith('ppk-') else None)
+            build, validate = update.build, update.validate
+        target = efuse_data_create(out=a.out, source=a.source, material=a.material,
+                                   operation=operation, build=build, validate=validate)
+        from _material import NAME_SUFFIX
+        signed = target / (Path(a.material).name[:-len(NAME_SUFFIX)] + '-signed')
+        digest = json.loads((target / 'release-info.json').read_text())['material_sha256']
+    except (OSError, ValueError) as exc:
+        die(f'secure-image not published: {exc}')
+    print(f'result directory: {target}')
+    print(f'package SHA256: {digest}')
+    print(f'signed result created: {signed}')
+    if operation == 'init':
+        print('CONFIDENTIAL: init/INIT_PROVISION.BIN contains AES provisioning material; keep access restricted. wrap-package.sh creates the init tar.')
+    if operation in ('image-update', 'id-revoke', 'ppk-add', 'ppk-revoke'):
+        from _image_update import IV_NOTICE
+        print(IV_NOTICE)
+    print('SECURE_IMAGE_RESULT ' + json.dumps({
+        'format': 'mango-secure-image-result/1', 'operation': operation,
+        'out': str(target), 'signed': str(signed), 'sha256': digest}, separators=(',', ':')))
+    print(f'next: wrap-package.sh --secured --materials {a.material} --signed {signed}')
+
+
 # -------------------------------------------------------------------- main
 def main():
+    if sys.argv[1:2] == ['secure-image']:
+        secure_image(sys.argv[2:])
+        return
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest='cmd', required=True)
 
     p = sp.add_parser('plan')
     for k in ('before-key', 'after-key', 'ppk-before', 'ppk-after', 'iv-meta', 'iv-plm', 'before-efuse', 'after-efuse'):
         p.add_argument('--' + k, required=True)
-    p.add_argument('--user-slot', type=int, choices=(0, 1), default=0)
     p.set_defaults(fn=cmd_plan)
 
     p = sp.add_parser('mkinit')
@@ -697,7 +824,6 @@ def main():
     p = sp.add_parser('mkrun1')
     for k in ('template', 'out', 'before-key', 'after-key', 'ppk-before', 'iv-meta', 'iv-plm'):
         p.add_argument('--' + k, required=True)
-    p.add_argument('--aes-slot', default='')
     p.add_argument('--revoke', default='')
     p.set_defaults(fn=cmd_mkrun1)
 
@@ -706,11 +832,10 @@ def main():
     p.add_argument('--out', required=True)
     p.set_defaults(fn=cmd_mkrun2)
 
-    p = sp.add_parser('editbif')
-    p.add_argument('--src', required=True)
-    p.add_argument('--out', required=True)
-    p.add_argument('--n', type=int, choices=(0, 1), required=True)
-    p.set_defaults(fn=cmd_editbif)
+    p = sp.add_parser('expected-arm')
+    for k in ('fwtool', 'arm'):
+        p.add_argument('--' + k, required=True)
+    p.set_defaults(fn=cmd_expected_arm)
 
     p = sp.add_parser('blobcheck')
     for k in ('fwtool', 'elf', 'request', 'arm', 'after-key'):
@@ -721,10 +846,9 @@ def main():
     p.set_defaults(fn=cmd_blobcheck)
 
     p = sp.add_parser('imgcheck')
-    p.add_argument('kind', choices=('before', 'prov', 'after', 'unsigned'))
+    p.add_argument('kind', choices=('before', 'prov', 'unsigned'))
     p.add_argument('bin')
     p.add_argument('--expect-ppk', default='')
-    p.add_argument('--keysrc', default='')
     p.add_argument('--images', type=int)
     p.add_argument('--revoke-id', type=int, default=0)
     p.set_defaults(fn=cmd_imgcheck)
